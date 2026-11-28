@@ -7,6 +7,8 @@ import { activeLyricPhrase, resolveLyricPhrases } from "../../highway/noteFlags.
 import { MEDIA_ACCEPT } from "../../services/mediaMetadata.js";
 import { dragHasFiles, readDrop, songFoldersFromFileList } from "../../services/droppedItems.js";
 import { SongArchiveError } from "../../services/songArchives.js";
+import { canImportFromYouTube } from "../../services/youtubeImport.js";
+import YouTubeImportDialog from "../../components/YouTubeImportDialog.jsx";
 import { I } from "../../icons.jsx";
 import { takeCardName, takeTitle } from "./takeNames.js";
 import { GenerationPreviewStage } from "./LiveGeneration.jsx";
@@ -881,6 +883,8 @@ export default function PreviewStage({ project, ws, highwayRef, onOpenSongFolder
   const [folderError, setFolderError] = useState("");
   const folderInputRef = useRef(null);
   const canOpenFolders = Boolean(onOpenSongFolders) && !sourceAudioFile && !busy;
+  const [youtubeOpen, setYoutubeOpen] = useState(false);
+  const canImportYouTube = canImportFromYouTube() && !sourceAudioFile && !busy;
   const [compareLayout, setCompareLayout] = useState("side");
   const [comparePlaying, setComparePlaying] = useState(false);
   const [compareProgress, setCompareProgress] = useState({ time: 0, duration: 0 });
@@ -1261,7 +1265,27 @@ export default function PreviewStage({ project, ws, highwayRef, onOpenSongFolder
               <I.folder /> {folderBusy ? t("Opening…") : t("Open a Clone Hero song folder")}
             </button>
           )}
+          {canImportYouTube && (
+            <button
+              type="button"
+              className="dz-folder"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setYoutubeOpen(true);
+              }}
+            >
+              <I.play /> {t("Paste a YouTube link")}
+            </button>
+          )}
         </label>
+        {canImportYouTube && (
+          <YouTubeImportDialog
+            open={youtubeOpen}
+            onClose={() => setYoutubeOpen(false)}
+            onImported={(saved) => project.openSavedSource(saved)}
+          />
+        )}
         </>
       ) : (
         <div

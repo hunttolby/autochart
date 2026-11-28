@@ -16,6 +16,9 @@ const { createHostContext } = require("./hostContext.cjs");
 const cacheOwnership = require("./cacheOwnership.cjs");
 const { migrateLegacyCache } = require("./cacheMigration.cjs");
 const { FileCapabilityRegistry } = require("./fileCapabilities.cjs");
+const { YtDlpTool } = require("./ytDlpTool.cjs");
+const { YouTubeImporter, registerYouTubeIpc } = require("./youtubeImport.cjs");
+const { resolveFfmpegPath } = require("./ffmpegPath.cjs");
 const { resolveLibrarySavePayload } = require("./libraryPayload.cjs");
 const { prepareVideoPreview, getVideoPreviewSource } = require("./videoPreview.cjs");
 const {
@@ -769,6 +772,14 @@ function registerIpcHandlers() {
       ...source,
       purpose: `library:${role}`,
     });
+  });
+  registerYouTubeIpc(ipcMain, {
+    importer: new YouTubeImporter({
+      tool: new YtDlpTool({ toolsDir: path.join(userDataPath(), "tools", "yt-dlp") }),
+      ffmpegPath: resolveFfmpegPath,
+      workRoot: async () => (await prepareCacheDirectory(await readAppSettings())).path,
+    }),
+    fileCapabilities,
   });
   ipcMain.handle("library:getAssetSource", async (_event, { songId, fileName }) => {
     const source = await libraryStore.getMediaAssetSource(

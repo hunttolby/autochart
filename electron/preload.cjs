@@ -117,6 +117,19 @@ contextBridge.exposeInMainWorld("autochart", {
       return () => ipcRenderer.removeListener("modelSetup:installEvent", listener);
     },
   },
+  youtube: {
+    isAvailable: () => true,
+    lookup: (url) => ipcRenderer.invoke("youtube:lookup", { url: String(url || "") }),
+    download: ({ jobId, mode, backgroundImage } = {}) =>
+      ipcRenderer.invoke("youtube:download", { jobId: String(jobId || ""), mode: mode === "video" ? "video" : "audio", backgroundImage: Boolean(backgroundImage) }),
+    cancel: (jobId) => ipcRenderer.invoke("youtube:cancel", String(jobId || "")),
+    discard: (jobId) => ipcRenderer.invoke("youtube:discard", String(jobId || "")),
+    onProgress: (callback) => {
+      const listener = (_event, payload) => callback(payload);
+      ipcRenderer.on("youtube:progress", listener);
+      return () => ipcRenderer.removeListener("youtube:progress", listener);
+    },
+  },
   hardware: {
     isAvailable: () => true,
     probe: () => ipcRenderer.invoke("hardware:probe"),
