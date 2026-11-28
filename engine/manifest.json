@@ -183,6 +183,54 @@
         "backend": "onnxruntime-node",
         "executionProvider": "cpu"
       }
+    },
+    {
+      "id": "autochart.fretformer.custom-onnx",
+      "label": "Custom",
+      "titleTag": "Custom",
+      "badge": "Custom",
+      "description": "A Fretformer 2-compatible model loaded from a folder you choose in Settings (or <model files>/fretformer-custom).",
+      "status": "experimental",
+      "availability": "installed",
+      "platforms": [
+        "linux",
+        "darwin",
+        "win32"
+      ],
+      "capabilities": {
+        "difficulties": [
+          "easy",
+          "medium",
+          "hard",
+          "expert"
+        ],
+        "sustains": "never-strip",
+        "triples": true,
+        "requiresGpu": false,
+        "usesTimingCache": true,
+        "usesStemCache": true,
+        "descriptorKnobs": ["speed", "chords", "hopos", "taps", "movement"],
+        "structureMarkers": ["solos", "sections"]
+      },
+      "separation": {
+        "model": "htdemucs_6s",
+        "stemSet": "htdemucs_6s",
+        "cacheSubdir": "stems_htdemucs_6s",
+        "stems": ["drums", "bass", "vocals", "guitar", "other"]
+      },
+      "models": {
+        "onnxFolder": "fretformer-custom",
+        "folderSetting": "customModelFolder"
+      },
+      "runtime": {
+        "backend": "onnxruntime-node",
+        "executionProvider": "cpu",
+        "devices": {
+          "linux": { "demucs": "cpu" },
+          "darwin": { "demucs": "cpu" },
+          "win32": { "demucs": "cpu" }
+        }
+      }
     }
   ]
 }

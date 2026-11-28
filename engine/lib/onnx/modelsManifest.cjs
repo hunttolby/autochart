@@ -16,6 +16,8 @@ const { parseNpz } = require("./prefixTables.mjs");
 
 function resolveModelsFolder(engineRoot, job) {
   const folderName = onnxFolderName(job);
+  // The Custom model's folder arrives already resolved to the folder the user chose.
+  if (path.isAbsolute(folderName)) return folderName;
   const override = job?.engine?.modelsFolder;
   if (override && fs.existsSync(path.join(override, folderName, "manifest.json"))) {
     return path.join(override, folderName);

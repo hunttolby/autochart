@@ -436,10 +436,26 @@ async function inferGeneratorModelFiles(generator, coveredKeys, roots, installed
   return files;
 }
 
+// A generator with models.folderSetting (the Custom model) loads from the folder
+// stored in that setting when one is chosen, else from <modelsFolder>/<onnxFolder>.
+function resolvedOnnxFolder(generator, settings = {}) {
+  const models = plainObject(generator?.models);
+  const settingKey = String(models.folderSetting || "").trim();
+  const chosen = settingKey ? String(settings?.[settingKey] || "").trim() : "";
+  if (chosen && path.isAbsolute(chosen)) return chosen;
+  return String(models.onnxFolder || "").trim();
+}
+
+// The generator as the engine job sees it: models.onnxFolder already resolved.
+function generatorWithResolvedModels(generator, settings = {}) {
+  const models = plainObject(generator?.models);
+  if (!models.folderSetting) return generator;
+  return { ...generator, models: { ...models, onnxFolder: resolvedOnnxFolder(generator, settings) } };
+}
+
 // ONNX graph folders need per-graph inspection; inspectFile would mark the directory "ready".
-async function inferOnnxGeneratorFiles(generator, roots, manifest) {
-  const onnxModels = plainObject(generator?.models);
-  const folderRel = String(onnxModels.onnxFolder || "").trim();
+async function inferOnnxGeneratorFiles(generator, roots, manifest, settings = {}) {
+  const folderRel = resolvedOnnxFolder(generator, settings);
   if (!folderRel) return null;
 
   const engineRoot = engineRootFromManifest(manifest);
@@ -612,7 +628,7 @@ async function buildGeneratorReadiness({ manifest, catalog, componentsById, root
     const coveredKeys = new Set(requirements.flatMap(componentFileKeys));
     const onnxModels = plainObject(generator.models);
     const inferredFiles = onnxModels.onnxFolder
-      ? await inferOnnxGeneratorFiles(generator, roots, manifest)
+      ? await inferOnnxGeneratorFiles(generator, roots, manifest, settings)
       : await inferGeneratorModelFiles(generator, coveredKeys, roots, installedCatalogs);
     readiness[generator.id] = {
       generatorId: generator.id,
@@ -628,6 +644,9 @@ async function buildGeneratorReadiness({ manifest, catalog, componentsById, root
       inferredFiles,
       ...summarizeGeneratorStatus(requirements, inferredFiles),
     };
+    if (onnxModels.folderSetting && !readiness[generator.id].ready) {
+      readiness[generator.id].message = `${generator.label}'s model files aren't all in ${resolvedOnnxFolder(generator, settings)}. Choose its folder in Settings.`;
+    }
   }
   return readiness;
 }
@@ -908,7 +927,9 @@ module.exports = {
   decorateManifest,
   deriveCombinedStatus,
   generatorFailureMessage,
+  generatorWithResolvedModels,
   readinessForCommand,
+  resolvedOnnxFolder,
   requirementIdsForCommand,
   requirementIdsForGeneration,
   loadCatalog,

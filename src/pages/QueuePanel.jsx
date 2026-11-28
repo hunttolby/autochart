@@ -6,7 +6,7 @@ import { DIFF } from "../data/difficultyMetadata.js";
 import { GAME_LIBRARY_NAME, GAME_LIBRARY_SAVE_LABEL, GAME_LIBRARY_SAVED_LABEL } from "../data/gameLibrary.js";
 import { generationDownloadSize } from "../data/generationCatalog.js";
 import { GENERATION_DIFFICULTIES, GENERATION_PRESETS } from "../data/generationSettings.js";
-import { MODEL_FAMILIES, defaultGeneratorIdFrom, isBetaGenerator, selectableGeneratorsFrom } from "../data/modelFamilies.js";
+import { defaultGeneratorIdFrom, downloadableFamilyFor, isBetaGenerator, selectableGeneratorsFrom } from "../data/modelFamilies.js";
 import { isMissingLibraryFolderError } from "../hooks/useLibraryFolderGate.js";
 import { I } from "../icons.jsx";
 import { listGenerators } from "../services/generation.js";
@@ -149,7 +149,7 @@ export default function QueuePanel({ songs, folderGate, onOpen, onAddAll, canAdd
 
   const setup = generator?.setup || null;
   const family = setup && !setup.ready && setup.status !== "unsupported"
-    ? MODEL_FAMILIES.find((item) => item.generatorId === generator.id || item.inpaintGeneratorId === generator.id)
+    ? downloadableFamilyFor(generator.id)
     : null;
   const familyInstalling = Boolean(family && installing.includes(family.packId));
   const pack = family && manifest?.setup?.scan?.packs?.find((item) => item.id === family.packId);
