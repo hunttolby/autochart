@@ -1264,6 +1264,17 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     }
   };
 
+  // A project saved elsewhere (a YouTube import) opens here as if its media
+  // had been dropped on the stage.
+  const openSavedSource = async (saved) => {
+    const persisted = await getSongRecord(saved.id);
+    if (!persisted) throw new Error("The new project could not be reloaded.");
+    const payload = await recordToImported(persisted);
+    pendingSeedSongIdRef.current = null;
+    onGeneratedSong?.(payload);
+    onSaved?.();
+  };
+
   const refreshImportedSong = async (preferredVersionId = null) => {
     if (!songId) return null;
     const savedRecord = await getSongRecord(songId);
@@ -2938,6 +2949,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     pickAlbumArt,
     clearAlbumArt,
     handleMediaFile,
+    openSavedSource,
     // status
     busy,
     busyAction,

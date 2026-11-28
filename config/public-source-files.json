@@ -372,6 +372,17 @@
     "src/web/webEngine.js",
     "vite.config.js",
     "vite.web.config.js",
-    "web.html"
+    "web.html",
+    "electron/ytDlpTool.cjs",
+    "electron/youtubeImport.cjs",
+    "electron/youtubeMetadata.cjs",
+    "src/services/youtubeImport.js",
+    "src/components/YouTubeImportDialog.jsx",
+    "scripts/test-youtube-import.cjs",
+    "scripts/test-youtube-import-electron.cjs",
+    "scripts/youtube-import-fake-yt-dlp.cjs",
+    "fixtures/youtube-import/README.md",
+    "fixtures/youtube-import/audio-opus.webm",
+    "docs/youtube-import.md"
   ]
 }

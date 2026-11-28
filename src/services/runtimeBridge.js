@@ -39,6 +39,14 @@ export function electronWindow() {
   return getAutochartBridge()?.window || null;
 }
 
+export function electronYouTube() {
+  return getAutochartBridge()?.youtube || null;
+}
+
+export function hasElectronYouTube() {
+  return Boolean(electronYouTube()?.isAvailable?.());
+}
+
 export function hasElectronLibrary() {
   return Boolean(electronLibrary()?.isAvailable?.());
 }

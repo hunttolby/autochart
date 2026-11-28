@@ -29,7 +29,8 @@ export function emptyReplacementSourceArtifacts() {
   return { demucs: { activeId: DEFAULT_DEMUCS_ID, activeBySourceVariant: {}, items: [] } };
 }
 
-export function buildSourceReplacementRecord({ file, mediaInfo = {}, backgroundType = null } = {}) {
+// background, when given, is { type, blob } with media other than the song's.
+export function buildSourceReplacementRecord({ file, mediaInfo = {}, backgroundType = null, background: separateBackground } = {}) {
   if (!file) throw new Error("A source media file is required.");
   const now = Date.now();
   const meta = mediaInfo.meta || {};
@@ -39,9 +40,11 @@ export function buildSourceReplacementRecord({ file, mediaInfo = {}, backgroundT
     .trim() || "Untitled";
   const title = String(meta.title || "").trim() || fallbackTitle;
   const albumArt = mediaInfo.albumBlob || null;
-  const background = backgroundType
-    ? { type: backgroundType, blob: file }
-    : null;
+  const background = separateBackground !== undefined
+    ? separateBackground
+    : backgroundType
+      ? { type: backgroundType, blob: file }
+      : null;
   return {
     schemaVersion: 2,
     id: newSongId(),
@@ -73,7 +76,7 @@ export function buildSourceReplacementRecord({ file, mediaInfo = {}, backgroundT
       audio: file.name || "audio.bin",
       albumArt: albumArt ? albumArt.name || "album.bin" : null,
       background: background
-        ? { type: background.type, file: file.name || (background.type === "video" ? "background.mp4" : "background.png") }
+        ? { type: background.type, file: background.blob?.name || (background.type === "video" ? "background.mp4" : "background.png") }
         : null,
     },
     _blobs: {

@@ -6441,6 +6441,57 @@ button.take-card.placeholder:disabled { opacity: .55; cursor: not-allowed; }
   .lib-prompt[open] { animation: none; }
 }
 
+/* ---------- Import from YouTube (components/YouTubeImportDialog.jsx) ---------- */
+.yt-import { width: min(560px, calc(100vw - 2 * var(--sp-6))); }
+.yt-import-url { display: flex; align-items: flex-end; gap: var(--sp-2); }
+.yt-import-url .field { flex: 1; min-width: 0; }
+.yt-import-url > button { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+.yt-import-url > button svg { width: 15px; height: 15px; }
+.yt-import-video {
+  margin: 0;
+  display: flex; flex-direction: column; gap: 2px;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-box);
+  background: var(--purple-bg);
+  min-width: 0;
+}
+.yt-import-video-title { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.yt-import-video-meta { font-size: var(--fs-sm); color: var(--text-dim); }
+.yt-import-fields { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-2); }
+.yt-import-modes { border: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+.yt-import-modes legend { font-size: var(--fs-sm); color: var(--text-dim); margin-bottom: 6px; padding: 0; }
+.yt-import-mode {
+  display: flex; gap: 10px; align-items: flex-start;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--r-box);
+  cursor: pointer;
+}
+.yt-import-mode.is-on { border-color: var(--purple); background: color-mix(in srgb, var(--purple-bg) 50%, transparent); }
+.yt-import-mode.is-disabled { opacity: .55; cursor: not-allowed; }
+.yt-import-mode input { margin-top: 3px; accent-color: var(--purple); }
+.yt-import-mode span { display: flex; flex-direction: column; gap: 2px; }
+.yt-import-mode small { color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.4; }
+.yt-import-check {
+  display: flex; align-items: center; gap: 8px;
+  margin: -2px 0 2px var(--sp-6);
+  font-size: var(--fs-sm); color: var(--text-dim); cursor: pointer;
+}
+.yt-import-check input { accent-color: var(--purple); }
+.yt-import-status { margin: 0; display: flex; align-items: center; gap: 8px; font-size: var(--fs-md); color: var(--text-dim); }
+.yt-import-spinner {
+  width: 14px; height: 14px; flex: none;
+  border: 2px solid var(--purple-bd); border-top-color: var(--purple);
+  border-radius: 50%;
+  animation: genSpin .8s linear infinite;
+}
+@media (max-width: 560px) {
+  .yt-import-fields { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .yt-import-spinner { animation: none; }
+}
+
 /* ============================================================
    RELEASE WINDOW — updates and What's new (components/ReleaseCard.jsx)
    ============================================================ */

@@ -40,6 +40,8 @@
     "test:highway-playback": "electron scripts/test-highway-playback-electron.cjs",
     "test:generation-queue": "electron scripts/test-generation-queue.cjs",
     "test:generation-navigation": "electron scripts/test-generation-navigation.cjs",
+    "test:youtube-import": "node scripts/test-youtube-import.cjs",
+    "test:youtube-import-ui": "electron scripts/test-youtube-import-electron.cjs",
     "test:library-folder-prompt": "electron scripts/test-library-folder-prompt-electron.cjs",
     "test:window-fit": "node scripts/test-window-fit.cjs",
     "test:owned-fullscreen": "electron scripts/test-owned-fullscreen-electron.cjs",

@@ -32,6 +32,15 @@ function hasElectronLibrary() {
 
 async function blobToPayload(blob, fallbackName, fallbackMime, role) {
   if (!blob) return null;
+  // A file the main process downloaded (YouTube import) arrives already
+  // registered: { libraryAssetToken, name, type }.
+  if (blob.libraryAssetToken) {
+    return {
+      name: blob.name || fallbackName,
+      mime: blob.type || fallbackMime,
+      source: { kind: "selected-file", token: blob.libraryAssetToken },
+    };
+  }
   const capability = await electronFiles()?.registerLibraryAsset?.(blob, role);
   if (capability?.token) {
     return {
