@@ -91,6 +91,7 @@ function testErrors() {
     "ERROR: [youtube] abc: Private video. Sign in if you've been granted access to this video": "private",
     "ERROR: [youtube] abc: Video unavailable. This video has been removed by the uploader": "removed",
     "ERROR: [youtube] abc: Video unavailable": "unavailable",
+    "ERROR: [youtube] abc: This video is unavailable": "unavailable",
     "ERROR: [youtube] abc: The uploader has not made this video available in your country": "region-blocked",
     "ERROR: [youtube] abc: Join this channel to get access to members-only content like this video": "members-only",
     "ERROR: [youtube] abc: This live event will begin in 3 hours.": "live",

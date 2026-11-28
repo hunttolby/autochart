@@ -40,7 +40,7 @@ const ERROR_PATTERNS = [
   ["region-blocked", /not (?:made this video )?available in your country|geo[- ]?restrict/i],
   ["live", /live event will begin|premieres? in|is_upcoming|this live stream/i],
   ["removed", /has been removed|account associated with this video has been terminated|no longer available|copyright claim/i],
-  ["unavailable", /video unavailable|this video is not available|unable to extract|is not a valid url|incomplete youtube id/i],
+  ["unavailable", /video unavailable|this video is (?:not available|unavailable)|unable to extract|is not a valid url|incomplete youtube id/i],
   ["network", /unable to download (?:webpage|api page)|getaddrinfo|name or service not known|timed out|connection (?:refused|reset)|network is unreachable|urlopen error|temporary failure in name resolution/i],
   ["forbidden", /HTTP Error 403/i],
 ];
