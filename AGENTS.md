@@ -5,7 +5,7 @@
 - `npm run dev` — Vite dev server on :5173 (browser mode: folder import works through the picker and persists in IndexedDB; generation and native export require Electron)
 - `npm run electron:dev` — Vite + Electron concurrently; the real app
 - `npm run build` — production build to `dist/`
-- `npm run ffmpeg:prepare` — build the bundled audio/video LGPL FFmpeg and its matching source archive (native C build tools required; packaging prepares it automatically)
+- `npm run ffmpeg:prepare` — build the bundled audio/video LGPL FFmpeg and its matching source archive (native C build tools required, except on Windows without MSYS2, where it installs the release's `ffmpeg.exe` pinned in `scripts/ffmpeg-prebuilt.json`; packaging prepares it automatically)
 - `npm run test:video-preview` — Electron video conversion, thumbnail, seek and saved-background regression harness using the synthetic MPEG-4/AAC fixture; optionally pass `-- /absolute/path/to/video.mp4` for another conversion-required video
 - `npm run release:verify` — release gate: dependency audit, package contents, runtime artifacts, source licenses, path safety, media persistence, direct engine/WebGPU parity, and packaged generation smoke checks
 - `npm run release:stage -- /new/output /linux/artifacts /windows/artifacts /mac/artifacts` — verify completed native artifacts and stage six public downloads with exact sources/notices in one ZIP; `npm run test:release-staging` checks this consolidation

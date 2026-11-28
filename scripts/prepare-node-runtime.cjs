@@ -297,6 +297,7 @@ async function prepareNodeRuntime(context = {}) {
 
 module.exports = prepareNodeRuntime;
 module.exports.NODE_VERSION = NODE_VERSION;
+module.exports.extractZipEntry = extractZipEntry;
 
 if (require.main === module) {
   prepareNodeRuntime()

@@ -5,8 +5,10 @@ const path = require("path");
 const os = require("os");
 const crypto = require("crypto");
 const { spawn } = require("child_process");
+const { pipeline } = require("stream/promises");
 const tar = require("tar");
 const inputs = require("./ffmpeg-sources.json");
+const prebuilt = require("./ffmpeg-prebuilt.json");
 const root = path.resolve(__dirname, "..");
 const recipeFiles = ["ffmpeg-sources.json", "ffmpeg-build.sh"];
 const hash = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
@@ -67,36 +69,80 @@ function run(command, args, options = {}) {
     child.on("exit", (code, signal) => code === 0 ? resolve() : reject(new Error(`${command} failed (${signal || code}).`)));
   });
 }
-async function download(source, destination) {
+async function download(source, destination, maxBytes = 64 * 1024 * 1024) {
   if (fs.existsSync(destination)) {
-    if (fileHash(destination) !== source.sha256) throw new Error(`Source checksum mismatch: ${source.name}`);
+    if (fileHash(destination) !== source.sha256) throw new Error(`Checksum mismatch: ${source.name}`);
     return;
   }
   let url = source.url;
   for (let redirects = 0; redirects <= 5; redirects++) {
-    if (new URL(url).protocol !== "https:") throw new Error("FFmpeg sources require HTTPS.");
-    const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(120000) });
+    if (new URL(url).protocol !== "https:") throw new Error("FFmpeg downloads require HTTPS.");
+    const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(30 * 60 * 1000) });
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       await response.body?.cancel();
       url = new URL(response.headers.get("location"), url).href;
       continue;
     }
     if (!response.ok) throw new Error(`Download failed: ${source.name} (${response.status})`);
-    const chunks = [];
-    let size = 0;
-    for await (const chunk of response.body) {
-      size += chunk.length;
-      if (size > 64 * 1024 * 1024) throw new Error("FFmpeg source download exceeds 64 MiB.");
-      chunks.push(chunk);
+    const temporary = `${destination}.download`;
+    fs.rmSync(temporary, { force: true });
+    try {
+      let size = 0;
+      await pipeline(response.body, async function* (chunks) {
+        for await (const chunk of chunks) {
+          size += chunk.length;
+          if (size > maxBytes) throw new Error(`${source.name} exceeds ${maxBytes} bytes.`);
+          yield chunk;
+        }
+      }, fs.createWriteStream(temporary, { flags: "wx" }));
+      if (fileHash(temporary) !== source.sha256) throw new Error(`Checksum mismatch: ${source.name}`);
+      fs.renameSync(temporary, destination);
+    } catch (error) {
+      fs.rmSync(temporary, { force: true });
+      throw error;
     }
-    const bytes = Buffer.concat(chunks);
-    if (hash(bytes) !== source.sha256) throw new Error(`Source checksum mismatch: ${source.name}`);
-    fs.writeFileSync(destination, bytes, { flag: "wx" });
     return;
   }
-  throw new Error("Too many source download redirects.");
+  throw new Error("Too many download redirects.");
 }
-async function prepareFfmpeg({ projectDir = root, platform = process.platform, arch = process.arch, rebuild = false } = {}) {
+// Windows without MSYS2: install the FFmpeg that a published release built from
+// this same recipe. Its receipt must name the current recipe hash, so a recipe
+// change needs a native build (or new pins) rather than a mismatched binary.
+async function provisionPrebuilt({ projectDir, platform, arch }) {
+  const target = `${platform}-${arch}`;
+  const pin = prebuilt[target];
+  if (!pin) throw new Error(`No prebuilt FFmpeg is pinned for ${target}; install the native build tools.`);
+  const directory = buildDirectory(projectDir, platform, arch);
+  const cache = path.dirname(directory);
+  const downloads = path.join(cache, "downloads");
+  fs.mkdirSync(downloads, { recursive: true });
+  console.log(`[ffmpeg] Fetching the prebuilt ${inputs.version} for ${target} from ${pin.app.url} (SHA-256 pinned).`);
+  const appZip = path.join(downloads, pin.app.name);
+  const sourcesZip = path.join(downloads, pin.sources.name);
+  await Promise.all([download(pin.app, appZip, pin.app.size), download(pin.sources, sourcesZip, pin.sources.size)]);
+  const { extractZipEntry } = require("./prepare-node-runtime.cjs");
+  const staging = fs.mkdtempSync(path.join(cache, "prebuilt-"));
+  try {
+    const output = path.join(staging, "output");
+    fs.mkdirSync(output);
+    await extractZipEntry(appZip, pin.app.executable, path.join(output, path.basename(pin.app.executable)));
+    await extractZipEntry(appZip, pin.app.receipt, path.join(output, "build.json"));
+    await extractZipEntry(sourcesZip, pin.sources.sourceArchive, path.join(output, "corresponding-source.tar.gz"));
+    const receipt = JSON.parse(fs.readFileSync(path.join(output, "build.json"), "utf8"));
+    if (receipt.target !== target || receipt.recipeSha256 !== recipeHash()) {
+      throw new Error("The pinned prebuilt FFmpeg was built from a different recipe; install the native build tools and run npm run ffmpeg:prepare.");
+    }
+    fs.rmSync(directory, { recursive: true, force: true });
+    fs.renameSync(output, directory);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+  return readBuild({ projectDir, platform, arch });
+}
+function msys2Bash() {
+  return process.env.AUTOCHART_MSYS2_BASH || "C:\\msys64\\usr\\bin\\bash.exe";
+}
+async function prepareFfmpeg({ projectDir = root, platform = process.platform, arch = process.arch, rebuild = false, usePrebuilt = false } = {}) {
   if (platform !== process.platform || arch !== process.arch) throw new Error("Build FFmpeg on the target OS and architecture.");
   if (!require("../config/supported-targets.cjs").supportedTarget(platform, arch)) throw new Error("Unsupported FFmpeg target.");
   const directory = buildDirectory(projectDir, platform, arch);
@@ -104,6 +150,8 @@ async function prepareFfmpeg({ projectDir = root, platform = process.platform, a
   // A build from an older recipe is rebuilt; checksum mismatches still fail.
   const current = fs.existsSync(receiptPath) && JSON.parse(fs.readFileSync(receiptPath, "utf8")).recipeSha256 === recipeHash();
   if (!rebuild && current) return readBuild({ projectDir, platform, arch });
+  // --rebuild (and public-release verification) always compiles from source.
+  if (usePrebuilt || (!rebuild && platform === "win32" && !fs.existsSync(msys2Bash()))) return provisionPrebuilt({ projectDir, platform, arch });
   const cache = path.dirname(directory);
   const downloads = path.join(cache, "downloads");
   fs.mkdirSync(downloads, { recursive: true });
@@ -127,7 +175,7 @@ async function prepareFfmpeg({ projectDir = root, platform = process.platform, a
     "The app executes FFmpeg separately; replace resources/ffmpeg/ffmpeg (ffmpeg.exe on Windows) with your rebuilt executable.\n" +
     "Compiler and OS versions can change binary bytes; this recipe does not promise byte-for-byte reproducibility.\n");
   console.log(`[ffmpeg] Building ${inputs.version} for ${platform}-${arch}; sources are SHA-256 pinned.`);
-  const bash = platform === "win32" ? (process.env.AUTOCHART_MSYS2_BASH || "C:\\msys64\\usr\\bin\\bash.exe") : "bash";
+  const bash = platform === "win32" ? msys2Bash() : "bash";
   const msysRoot = platform === "win32" ? path.resolve(path.dirname(bash), "..", "..") : "";
   const shellPath = (value) => platform === "win32" ? value.replaceAll("\\", "/").replace(/^([A-Za-z]):/, (_, drive) => `/${drive.toLowerCase()}`) : value;
   await run(bash, [shellPath(path.join(sourceDir, "ffmpeg-build.sh")), shellPath(sourceDir), shellPath(work)], {
@@ -152,4 +200,4 @@ async function prepareFfmpeg({ projectDir = root, platform = process.platform, a
   return readBuild({ projectDir, platform, arch });
 }
 module.exports = { prepareFfmpeg, readBuild, buildDirectory, recipeHash, fileHash, buildEnvironment };
-if (require.main === module) prepareFfmpeg({ rebuild: process.argv.includes("--rebuild") }).then((build) => console.log(`[ffmpeg] Ready: ${build.executable}`)).catch((error) => { console.error(error); process.exitCode = 1; });
+if (require.main === module) prepareFfmpeg({ rebuild: process.argv.includes("--rebuild"), usePrebuilt: process.argv.includes("--prebuilt") }).then((build) => console.log(`[ffmpeg] Ready: ${build.executable}`)).catch((error) => { console.error(error); process.exitCode = 1; });
