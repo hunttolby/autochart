@@ -274,6 +274,31 @@ Lite when a device needs it, not before:
 Charts with a Lite take end their loading phrase with "(Fretformer 2 Lite)"
 (see `docs/chart-metadata.md`).
 
+## Custom model (local folder)
+
+`autochart.fretformer.custom-onnx` ("Custom", experimental, desktop only) runs
+a Fretformer 2-compatible model that isn't in the catalog. Its generator sets
+`models.folderSetting: "customModelFolder"`: when Settings → Folders → Custom
+model holds an absolute path, `modelManager.resolvedOnnxFolder` uses it,
+otherwise `<settings.modelsFolder>/fretformer-custom/`. Jobs carry the resolved
+absolute folder in `generator.models.onnxFolder`, which `modelsManifest.cjs`
+loads as is. Nothing is downloaded or hash-pinned: `generatorRequirements`
+lists no components, so readiness only checks that the folder's
+`manifest.json` and every graph it names exist. Like Lite it is
+`"availability": "installed"`, so Generate lists it once the folder is ready.
+
+The folder must match Fretformer 2's graph I/O, vocab, knobs, and manifest
+(`pipeline.mjs` refuses a vocab or knob mismatch). To start from the stock
+weights:
+
+```bash
+node scripts/make-custom-model-folder.cjs <modelsFolder>/fretformer-v2 <new folder> [--link]
+node scripts/smoke-generate.cjs --generator autochart.fretformer.custom-onnx --custom-model-folder <new folder> --skip-install --models-folder <modelsFolder>
+```
+
+then replace `encoder_fp32.onnx`, `decoder_step_fp32.onnx`,
+`prefix_tables.npz`, and `transcriber_manifest.json` with a trained export.
+
 ## Beat maps
 
 Beat maps belong to the analysis audio, not to a separation. Every generator

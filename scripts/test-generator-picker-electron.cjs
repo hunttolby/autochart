@@ -29,9 +29,11 @@ const KEPT_IDS = [
   "autochart.fretformer.v2-onnx",
   "autochart.fretformer.v2-inpaint-onnx",
 ];
-// Fretformer 2 Lite, an optional download that stays missing here, so it is
-// never listed.
+// Fretformer 2 Lite, an optional download, and the Custom model, loaded from a
+// folder, stay missing here, so they are never listed.
 const LITE_ID = "autochart.fretformer.v2-lite-onnx";
+const CUSTOM_ID = "autochart.fretformer.custom-onnx";
+const NEVER_LISTED = new Set([LITE_ID, CUSTOM_ID]);
 const BETA_ID = "autochart.fretformer.v2-inpaint-onnx";
 // The first six-stem generator outside beta is the one separation cards name,
 // and the one this test selects. It also marks solos.
@@ -58,7 +60,7 @@ async function main() {
   let fillInDrafts = false;
   let win;
   try {
-    assert.deepEqual(engineManifest.generators.map((generator) => generator.id), [V1_ID, ...KEPT_IDS, LITE_ID]);
+    assert.deepEqual(engineManifest.generators.map((generator) => generator.id), [V1_ID, ...KEPT_IDS, LITE_ID, CUSTOM_ID]);
     const chartText = chartWriter.writeChartText([[0, 0, 0], [192, 1, 0]], {
       title: "Picker fixture", difficulty: "expert", resolution: 192, syncLines: ["0 = B 120000"],
     }).text;
@@ -119,7 +121,7 @@ async function main() {
       preferences: { defaultGeneratorId: "", fillInDrafts },
       generators: engineManifest.generators.map((generator) => ({
         ...generator,
-        setup: generator.id === LITE_ID || (DOWNLOADED_LATER.has(generator.id) && !installedReady)
+        setup: NEVER_LISTED.has(generator.id) || (DOWNLOADED_LATER.has(generator.id) && !installedReady)
           ? { ready: false, status: "missing", message: `${generator.models.onnxFolder} is not installed.` }
           : { ready: true, status: "ready" },
       })),
@@ -203,7 +205,7 @@ async function main() {
     await waitFor(() => evaluate('Boolean(document.querySelector(".model-plate-picker select"))'), "model picker");
     assert.deepEqual(
       await pickerOptions(),
-      engineManifest.generators.filter((g) => g.id !== BETA_ID && g.id !== LITE_ID).map((g) => [g.id, g.label]),
+      engineManifest.generators.filter((g) => g.id !== BETA_ID && !NEVER_LISTED.has(g.id)).map((g) => [g.id, g.label]),
       "Fretformer 2 is listed before it is downloaded; Lite is not",
     );
     const pickModel = (id) => evaluate(`(() => {
@@ -259,7 +261,7 @@ async function main() {
     await waitFor(() => evaluate('Boolean(document.querySelector(".model-plate-picker select"))'), "model picker");
     assert.deepEqual(
       await pickerOptions(),
-      engineManifest.generators.filter((g) => g.id !== BETA_ID && g.id !== LITE_ID).map((g) => [g.id, g.label]),
+      engineManifest.generators.filter((g) => g.id !== BETA_ID && !NEVER_LISTED.has(g.id)).map((g) => [g.id, g.label]),
       "Inpaint is not offered while Write whole charts is off",
     );
 
@@ -270,7 +272,7 @@ async function main() {
     await waitFor(async () => (await pickerOptions()).some(([id]) => id === BETA_ID), "Inpaint in the picker");
     assert.deepEqual(
       await pickerOptions(),
-      engineManifest.generators.filter((g) => g.id !== LITE_ID).map((g) => [g.id, g.id === BETA_ID ? `${g.label} · Beta` : g.label]),
+      engineManifest.generators.filter((g) => !NEVER_LISTED.has(g.id)).map((g) => [g.id, g.id === BETA_ID ? `${g.label} · Beta` : g.label]),
     );
     assert.equal(await evaluate('document.querySelector(".model-plate-picker select").value'), SIX_STEM.id, "Fretformer 2 is the default once downloaded");
     assert.equal(await evaluate('Boolean(document.querySelector(".model-plate-badge"))'), false, "no badge");

@@ -10,6 +10,7 @@ const DEFAULT_SETTINGS = {
   cacheParentFolder: "",
   cacheFolder: "",
   cloneHeroLibraryFolder: "",
+  customModelFolder: "",
   hardwareMode: "auto",
   updateChannel: "stable",
   theme: "system",
@@ -78,6 +79,10 @@ export async function chooseProjectsFolder() {
 
 export async function chooseModelsFolder() {
   return chooseFolder("chooseModelsFolder", t("Choose chart generation files folder"));
+}
+
+export async function chooseCustomModelFolder() {
+  return chooseFolder("chooseCustomModelFolder", t("Choose the Custom model folder"));
 }
 
 export async function chooseCacheFolder() {

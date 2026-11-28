@@ -9,7 +9,8 @@ map and regression commands.
 
 Use Node 24.19.0 to match the release workflow and a compatible npm version.
 Install the [native FFmpeg build prerequisites](ffmpeg-source-status.md) for
-your OS, then run:
+your OS (on Windows they're optional: without MSYS2, `ffmpeg:prepare` installs
+the release's pinned `ffmpeg.exe`), then run:
 
 ```bash
 npm ci

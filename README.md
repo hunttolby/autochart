@@ -178,7 +178,9 @@ See the [engine docs](docs/engine-integration.md).
 ## Building from source
 
 You'll need Node 24 and the build tools for FFmpeg
-([details](docs/ffmpeg-source-status.md)).
+([details](docs/ffmpeg-source-status.md)). On Windows the build tools are
+optional: without them, `ffmpeg:prepare` downloads the release's pinned
+`ffmpeg.exe`.
 
 ```bash
 npm ci

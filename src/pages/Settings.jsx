@@ -20,6 +20,7 @@ import { BETA_MODELS, MODEL_FAMILIES, defaultGeneratorIdFrom, isBetaGenerator } 
 import {
   chooseCacheFolder,
   chooseCloneHeroLibraryFolder,
+  chooseCustomModelFolder,
   chooseModelsFolder,
   chooseProjectsFolder,
   clearCacheFolder,
@@ -42,6 +43,7 @@ const EMPTY_SETTINGS = {
   cloneHeroLibraryFolder: "",
   projectsFolder: "",
   modelsFolder: "",
+  customModelFolder: "",
   cacheParentFolder: "",
   cacheFolder: "",
   hardwareMode: "auto",
@@ -58,6 +60,7 @@ const FOLDER_ROWS = [
   { key: "projectsFolder", title: msg("Projects"), choose: chooseProjectsFolder },
   { key: "cacheFolder", title: msg("Cache"), choose: chooseCacheFolder },
   { key: "modelsFolder", title: msg("Model files"), choose: chooseModelsFolder },
+  { key: "customModelFolder", title: msg("Custom model"), choose: chooseCustomModelFolder },
 ];
 
 const KEEP_STEMS_HELP = msg("Charts only need a few MB from each separation, so the separated stems (hundreds of MB a song) are deleted afterwards. Turn this on to keep them. Playing stems separates the song again when they're gone.");
@@ -564,6 +567,18 @@ export default function Settings() {
     }
     if (status === "ready") return <StatusPill status="ready" />;
     if (status === "unsupported") return <StatusPill status="unsupported" />;
+    if (family.localFolder) {
+      return (
+        <button
+          className="settings-secondary model-action"
+          onClick={() => runAction("customModelFolder", chooseCustomModelFolder)}
+          disabled={Boolean(busy)}
+          title={t("Choose a folder with the model's manifest.json and ONNX files")}
+        >
+          {status === "missing" ? t("Choose folder") : t("Choose another folder")}
+        </button>
+      );
+    }
     const installing = busy === `installing-${family.id}`;
     const spaceShort = web && generatorsById.get(family.generatorId)?.setup?.spaceShort;
     const label = installing
@@ -603,7 +618,9 @@ export default function Settings() {
     ...family,
     action: familyAction(family),
     pickable: isReady(family.generatorId),
-    reason: t("Download {model} first", { model: family.label }),
+    reason: family.localFolder
+      ? t("Choose {model}'s folder first", { model: family.label })
+      : t("Download {model} first", { model: family.label }),
   });
   const families = MODEL_FAMILIES.filter((family) => !(web && family.desktopOnly));
   const modelRows = [

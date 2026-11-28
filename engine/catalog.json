@@ -688,6 +688,7 @@
     ],
     "autochart.fretformer.v2-lite-onnx": [
       "fretformer-2-lite-onnx"
-    ]
+    ],
+    "autochart.fretformer.custom-onnx": []
   }
 }

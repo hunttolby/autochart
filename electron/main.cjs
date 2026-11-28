@@ -565,6 +565,11 @@ function registerIpcHandlers() {
     return chooseSettingsFolder("modelsFolder", text.title, text.buttonLabel);
   });
 
+  ipcMain.handle("settings:chooseCustomModelFolder", async (_event, labels) => {
+    const text = dialogLabels(labels, "Choose the Custom model folder", "Use this folder");
+    return chooseSettingsFolder("customModelFolder", text.title, text.buttonLabel);
+  });
+
   ipcMain.handle("settings:chooseCacheFolder", async (_event, labels) => {
     const text = dialogLabels(labels, "Choose a parent folder for Autochart cache storage", "Use this folder");
     return chooseSettingsFolder("cacheFolder", text.title, text.buttonLabel);

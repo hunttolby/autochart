@@ -40,7 +40,27 @@ export const MODEL_FAMILIES = Object.freeze([
     packId: "fretformer-2-lite",
     downloadMb: 555,
   }),
+  // Not downloaded: loads a Fretformer 2-compatible model from the folder
+  // chosen in Settings (settings.customModelFolder).
+  Object.freeze({
+    id: "custom",
+    label: "Custom",
+    badge: "C",
+    experimental: true,
+    get about() { return t("Your own model, loaded from a folder you choose."); },
+    shortLabel: "Custom",
+    generatorId: "autochart.fretformer.custom-onnx",
+    packId: "",
+    localFolder: true,
+    desktopOnly: true,
+  }),
 ]);
+
+// The family whose model is offered for download, for Generate's download prompt.
+export function downloadableFamilyFor(generatorId) {
+  return MODEL_FAMILIES.find((family) => !family.localFolder
+    && (family.generatorId === generatorId || family.inpaintGeneratorId === generatorId)) || null;
+}
 
 // Models that come with a family's download and normally only redo picked
 // bars. With the "fillInDrafts" setting on they can also write whole charts,

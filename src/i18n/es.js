@@ -1085,4 +1085,10 @@ export default {
   "Stems ready ({leadIn}).": "Pistas listas ({leadIn}).",
   "This separation has no {stem} stem.": "Esta separación no tiene pista de {stem}.",
   "Full song": "Canción completa",
+  "Your own model, loaded from a folder you choose.": "Tu propio modelo, cargado desde una carpeta que eliges.",
+  "Custom model": "Modelo propio",
+  "Choose a folder with the model's manifest.json and ONNX files": "Elige una carpeta con el manifest.json y los archivos ONNX del modelo",
+  "Choose folder": "Elegir carpeta",
+  "Choose {model}'s folder first": "Primero elige la carpeta de {model}",
+  "Choose the Custom model folder": "Elige la carpeta del modelo Custom",
 };

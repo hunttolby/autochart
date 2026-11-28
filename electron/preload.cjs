@@ -76,6 +76,7 @@ contextBridge.exposeInMainWorld("autochart", {
     update: (patch) => ipcRenderer.invoke("settings:update", patch),
     chooseProjectsFolder: (labels) => ipcRenderer.invoke("settings:chooseProjectsFolder", labels),
     chooseModelsFolder: (labels) => ipcRenderer.invoke("settings:chooseModelsFolder", labels),
+    chooseCustomModelFolder: (labels) => ipcRenderer.invoke("settings:chooseCustomModelFolder", labels),
     chooseCacheFolder: (labels) => ipcRenderer.invoke("settings:chooseCacheFolder", labels),
     chooseCloneHeroLibraryFolder: (labels) =>
       ipcRenderer.invoke("settings:chooseCloneHeroLibraryFolder", labels),

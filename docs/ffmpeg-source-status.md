@@ -30,6 +30,13 @@ Install prerequisites:
   Also install `mingw-w64-ucrt-x86_64-meson`, `mingw-w64-ucrt-x86_64-ninja`
   and `mingw-w64-ucrt-x86_64-nasm` for dav1d.
   Set `AUTOCHART_MSYS2_BASH` if its bash.exe is installed elsewhere.
+  Without MSYS2, `npm run ffmpeg:prepare` (and packaging) installs the
+  `ffmpeg.exe` that the published release built from this same recipe instead:
+  it downloads the release ZIP and sources ZIP pinned in
+  `scripts/ffmpeg-prebuilt.json`, checks their SHA-256, and accepts the
+  executable only if its receipt names the current recipe hash. Its matching
+  corresponding-source archive comes with it. `--rebuild` and public-release
+  verification still compile from source; `--prebuilt` forces the download.
 
 Run `npm run ffmpeg:prepare`. Packaging and `npm run release:verify` also run
 this automatically. Downloads and builds are cached under

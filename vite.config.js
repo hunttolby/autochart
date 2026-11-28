@@ -25,5 +25,8 @@ export default defineConfig(({ command }) => ({
   server: {
     host: "127.0.0.1",
     port: 5173,
+    // On Windows a watched folder can't be renamed, so watching release/ makes
+    // electron-builder fail with EPERM while the dev server runs.
+    watch: { ignored: ["**/release/**"] },
   },
 }));

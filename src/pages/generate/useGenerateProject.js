@@ -24,7 +24,7 @@ import {
   buildSourceReplacementRecord,
 } from "./sourceReplacement.js";
 import { createEditorState, editorReducer } from "./edit/editorReducer.js";
-import { MODEL_FAMILIES, defaultGeneratorIdFrom, savedGeneratorChoice, selectableGeneratorsFrom } from "../../data/modelFamilies.js";
+import { MODEL_FAMILIES, defaultGeneratorIdFrom, downloadableFamilyFor, savedGeneratorChoice, selectableGeneratorsFrom } from "../../data/modelFamilies.js";
 import {
   LITE_FAMILY, LITE_GENERATOR_ID, nextSeparationClock, separationIsSlow, separationSecondsLeft,
 } from "./liteOffer.js";
@@ -2391,7 +2391,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   // The picked model isn't on this computer yet: Generate offers its download.
   const missingFamily = !isWebApp() && selectedGeneratorSetup && !selectedGeneratorSetup.ready
     && selectedGeneratorSetup.status !== "unsupported"
-    ? MODEL_FAMILIES.find((family) => family.generatorId === selectedGenerator.id || family.inpaintGeneratorId === selectedGenerator.id)
+    ? downloadableFamilyFor(selectedGenerator.id)
     : null;
   const modelDownload = missingFamily
     ? {

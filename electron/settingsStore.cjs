@@ -12,6 +12,7 @@ const PATH_KEYS = new Set([
   "cacheParentFolder",
   "cacheFolder",
   "cloneHeroLibraryFolder",
+  "customModelFolder",
 ]);
 const INTERNAL_SETTINGS_KEYS = new Set([
   "cachePathVersion",
@@ -30,6 +31,8 @@ const DEFAULT_SETTINGS = {
   cachePathVersion: CACHE_PATH_VERSION,
   legacyCacheFolder: "",
   cloneHeroLibraryFolder: "",
+  // The Custom model's folder; empty uses <modelsFolder>/fretformer-custom.
+  customModelFolder: "",
   hardwareMode: "auto",
   updateChannel: "stable",
   theme: "system",
