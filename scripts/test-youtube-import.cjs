@@ -74,6 +74,16 @@ function testDetails() {
     { title: "Uprising", artist: "Muse", album: "", year: "" }
   );
   assert.deepEqual(
+    suggestSongDetails({ title: "Queen – Bohemian Rhapsody (Official Video Remastered)", channel: "Queen Official" }),
+    { title: "Bohemian Rhapsody", artist: "Queen", album: "", year: "" }
+  );
+  assert.deepEqual(
+    suggestSongDetails({ title: "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)", channel: "Rick Astley" }),
+    { title: "Never Gonna Give You Up", artist: "Rick Astley", album: "", year: "" }
+  );
+  assert.equal(suggestSongDetails({ title: "Song (Remastered 2011)", channel: "Band" }).title, "Song");
+  assert.equal(suggestSongDetails({ title: "Song [2009 Remaster]", channel: "Band" }).title, "Song");
+  assert.deepEqual(
     suggestSongDetails({ title: "Through the Fire and Flames (Lyrics)", channel: "DragonForceVEVO" }),
     { title: "Through the Fire and Flames", artist: "DragonForce", album: "", year: "" }
   );

@@ -43,7 +43,7 @@ function parseYouTubeUrl(input) {
 
 // Video-title decorations that aren't part of the song's name.
 const TITLE_NOISE = new RegExp(
-  String.raw`\s*[\(\[\{]\s*(?:official\s*)?(?:hd\s*|hq\s*|4k\s*)?(?:music\s*video|video\s*clip|video|audio|lyrics?(?:\s*video)?|visuali[sz]er|official|hd|hq|4k|explicit|clean|color\s*coded\s*lyrics)(?:\s*(?:hd|hq|4k))?\s*[\)\]\}]`,
+  String.raw`\s*[\(\[\{]\s*(?:official\s*)?(?:hd\s*|hq\s*|4k\s*)?(?:music\s*video|video\s*clip|video|audio|lyrics?(?:\s*video)?|visuali[sz]er|official|hd|hq|4k|explicit|clean|color\s*coded\s*lyrics|remaster(?:ed)?(?:\s*\d{4})?|\d{4}\s*remaster(?:ed)?)(?:\s*(?:hd|hq|4k|remaster(?:ed)?))*\s*[\)\]\}]`,
   "gi"
 );
 
