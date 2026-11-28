@@ -51,3 +51,4 @@ No conventional test framework, linter, or formatter is configured. Custom Node 
 - **ONNX/WebGPU fallback:** WebGPU is attempted only through a standalone Node runtime that can initialize Dawn. If no adapter is available or provider initialization fails, the job reports the fallback and reruns on CPU; Electron-run-as-node is CPU-only.
 - See `docs/engine-integration.md` before changing generation behavior.
 - The installed-only generators are Fretformer 2 and Fretformer 2 Inpaint (one family in the UI).
+- The Custom generator (`autochart.fretformer.custom-onnx`) loads a Fretformer 2-compatible model from `settings.customModelFolder` (or `<modelsFolder>/fretformer-custom`); `scripts/make-custom-model-folder.cjs` builds one from stock weights. See "Custom model" in `docs/engine-integration.md`.

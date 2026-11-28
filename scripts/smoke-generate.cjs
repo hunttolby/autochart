@@ -28,6 +28,7 @@ Options:
   --asset-base-url <url>    Asset catalog base URL.
   --hardware <mode>         auto, cuda, webgpu, or cpu. Default: auto.
   --generator <id>          Generator id. Default: the catalog default.
+  --custom-model-folder <path>  Folder the Custom generator loads its model from (settings.customModelFolder).
   --generation-timeout-seconds <n>  Cancel generation after n seconds (default: 900; excludes installation).
   --difficulty <value>      easy, medium, hard, or expert. Default: expert.
   --seed <number>           Fixed generation seed. Default: 20260622.
@@ -52,6 +53,7 @@ function parseArgs(argv) {
     assetBaseUrl: process.env.AUTOCHART_ASSETS_BASE_URL || assetInstaller.DEFAULT_ASSET_BASE_URL,
     hardware: "auto",
     generator: "",
+    customModelFolder: "",
     generationTimeoutSeconds: 900,
     difficulty: "expert",
     seed: 20260622,
@@ -82,6 +84,7 @@ function parseArgs(argv) {
     else if (arg === "--asset-base-url") args.assetBaseUrl = next();
     else if (arg === "--hardware") args.hardware = next();
     else if (arg === "--generator") args.generator = next();
+    else if (arg === "--custom-model-folder") args.customModelFolder = path.resolve(next());
     else if (arg === "--generation-timeout-seconds") args.generationTimeoutSeconds = Number(next());
     else if (arg === "--difficulty") args.difficulty = next();
     else if (arg === "--seed") args.seed = Number.parseInt(next(), 10);
@@ -115,6 +118,7 @@ function defaultSettings(args) {
     modelsFolder: args.modelsFolder,
     cacheFolder: args.cacheFolder,
     cloneHeroLibraryFolder: "",
+    customModelFolder: args.customModelFolder,
     hardwareMode: args.hardware,
   };
 }
@@ -292,6 +296,16 @@ async function installIfNeeded(settings, args) {
   // instead of silently testing a different model root.
   const manifest = await engineManager.loadManifest();
   const generator = await pickGenerator(manifest, args);
+  // A local-folder model (Custom) has nothing to download: it is ready or it isn't.
+  if (generator.models?.folderSetting) {
+    const setup = currentScan.generatorReadiness?.[generator.id];
+    if (!setup?.ready) {
+      const missing = (setup?.inferredFiles || []).filter((file) => file.status !== "ready").map((file) => file.resolvedPath || file.path);
+      throw new Error(`${generator.label} is not ready: ${setup?.message || "not scanned"} ${missing.join(", ")}`.trim());
+    }
+    log("local model folder", modelManager.resolvedOnnxFolder(generator, runtimeSettings));
+    return { settings: runtimeSettings, scan: currentScan, hardware };
+  }
   const selectedManifest = path.join(settings.modelsFolder, await modelFolderOf(manifest, generator.id), "manifest.json");
   const directManifest = path.join(settings.modelsFolder, "manifest.json");
   const selectedModelsReady = fsSync.existsSync(selectedManifest) || fsSync.existsSync(directManifest);
