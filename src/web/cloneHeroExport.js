@@ -63,6 +63,8 @@ function buildSongIni(meta, resources = {}) {
     ["year", meta.year],
     ["genre", meta.genre],
     ["charter", meta.charter],
+    // Clone Hero / YARG song pack source, for sorting and filtering in-game.
+    ["source", "Autochart"],
     ["autochart_provenance_version", meta.autochart_provenance_version],
     ["autochart_ai_generated", meta.autochart_ai_generated],
     ["autochart_generated_difficulties", meta.autochart_generated_difficulties],

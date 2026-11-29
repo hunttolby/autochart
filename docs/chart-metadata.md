@@ -5,6 +5,9 @@ users set the musical genre; AI generation is not a genre. Generated exports
 use `Autochart` as their charter. Mixed exports preserve the imported credit
 and add Autochart. The charter field is read-only in the app.
 
+Every Clone Hero / YARG export sets the standard `source = Autochart` field in
+`song.ini` so songs can be sorted or filtered by source in-game.
+
 Exports containing generated guitar notes include these fields in `song.ini`
 and the `[Song]` section of `notes.chart` (quoted values in `.chart`):
 
