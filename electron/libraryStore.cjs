@@ -6,7 +6,13 @@ const { spawn } = require("child_process");
 const { pathToFileURL } = require("url");
 const { resolveFfmpegPath } = require("./ffmpegPath.cjs");
 const { isStrictChild, safeFolderName, strictFileName } = require("./pathSafety.cjs");
-const { fsyncDirectory: syncDirectory, fsyncHandle, promoteStagedFile, streamVerifiedToStaging } = require("./fileSafety.cjs");
+const {
+  fsyncDirectory: syncDirectory,
+  fsyncHandle,
+  promoteStagedFile,
+  renameWithRetry,
+  streamVerifiedToStaging,
+} = require("./fileSafety.cjs");
 const {
   ROLE_POLICY,
   assertInlineMediaAsset,
@@ -103,7 +109,7 @@ async function atomicWrite(filePath, data, beforeCommit = null) {
   try {
     await fs.writeFile(tmp, data);
     await beforeCommit?.();
-    await fs.rename(tmp, filePath);
+    await renameWithRetry(tmp, filePath);
   } catch (err) {
     await fs.rm(tmp, { force: true });
     throw err;
@@ -336,7 +342,9 @@ async function promoteStagedProject({
   let promoted = false;
   try {
     if (expectedProject) {
-      await fs.rename(candidate, backup);
+      // OneDrive / Windows search often lock the live project folder briefly;
+      // retry the backup rename instead of failing the whole generate/save.
+      await renameWithRetry(candidate, backup);
       backedUp = true;
       const backupState = await directoryState(root, backup);
       if (
@@ -368,7 +376,7 @@ async function promoteStagedProject({
         throw new Error("Project backup changed during promotion.");
       }
     }
-    await fs.rename(stageState.path, candidate);
+    await renameWithRetry(stageState.path, candidate);
     promoted = true;
     await syncDirectory(root);
   } catch (promotionError) {
@@ -381,13 +389,13 @@ async function promoteStagedProject({
         ) {
           throw new Error("Promoted project changed before rollback.");
         }
-        await fs.rename(candidate, stageState.path);
+        await renameWithRetry(candidate, stageState.path);
         promoted = false;
       }
       if (backedUp) {
         const current = await directoryState(root, candidate, { allowMissing: true });
         if (current) throw new Error("Project destination is occupied during rollback.");
-        await fs.rename(backup, candidate);
+        await renameWithRetry(backup, candidate);
         backedUp = false;
       }
       await syncDirectory(root);
@@ -1370,22 +1378,22 @@ async function promoteStagedExport(stageDir, destDir, expectedDestination) {
     throw new Error("Export destination changed while the replacement was being prepared.");
   }
   if (currentDestination) {
-    await fs.rename(destDir, backupDir);
+    await renameWithRetry(destDir, backupDir);
     backedUp = true;
   }
 
   try {
     await syncDirectory(parent);
-    await fs.rename(stageDir, destDir);
+    await renameWithRetry(stageDir, destDir);
     promoted = true;
     await syncDirectory(parent);
   } catch (promotionError) {
     try {
       if (promoted && await pathExists(destDir)) {
-        await fs.rename(destDir, stageDir);
+        await renameWithRetry(destDir, stageDir);
       }
       if (backedUp) {
-        await fs.rename(backupDir, destDir);
+        await renameWithRetry(backupDir, destDir);
         backedUp = false;
       }
       await syncDirectory(parent);

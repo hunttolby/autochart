@@ -703,6 +703,48 @@ async function main() {
       }
     }
   }
+
+  {
+    const sleeps = [];
+    let calls = 0;
+    await fileSafety.renameWithRetry("from", "to", {
+      attempts: 5,
+      delayMs: 10,
+      maxDelayMs: 50,
+      sleep: async (ms) => { sleeps.push(ms); },
+      rename: async () => {
+        calls += 1;
+        if (calls < 3) {
+          throw Object.assign(new Error("locked"), { code: "EPERM" });
+        }
+      },
+    });
+    assert.equal(calls, 3, "renameWithRetry recovers after transient EPERM");
+    assert.deepEqual(sleeps, [10, 20], "renameWithRetry backs off between retries");
+
+    await assert.rejects(
+      fileSafety.renameWithRetry("from", "to", {
+        attempts: 2,
+        delayMs: 1,
+        sleep: async () => {},
+        rename: async () => {
+          throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        },
+      }),
+      { code: "EBUSY" }
+    );
+
+    await assert.rejects(
+      fileSafety.renameWithRetry("from", "to", {
+        attempts: 5,
+        sleep: async () => {},
+        rename: async () => {
+          throw Object.assign(new Error("missing"), { code: "ENOENT" });
+        },
+      }),
+      { code: "ENOENT" }
+    );
+  }
   // Directory flushes are best effort only for unsupported operations, not EIO.
   const originalOpen = fs.open;
   let closed = 0;
