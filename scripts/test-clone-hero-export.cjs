@@ -61,6 +61,7 @@ async function main() {
       assert.equal(exported.slice(exported.indexOf("[SyncTrack]")), version.chart.text.slice(version.chart.text.indexOf("[SyncTrack]")), "export metadata must not change timing or tracks");
       assert.match(exported, /autochart_ai_generated = "true"/);
       assert.match(await ini(), /^charter = Autochart$/m);
+      assert.match(await ini(), /^source = Autochart$/m);
     }
     // The project rides along: autochart.json and the separation's mel tables.
     const projectFile = await import("../shared/projectFile.js");

@@ -75,6 +75,7 @@ const library = require("../electron/libraryStore.cjs");
       assert.equal(header.charter, expectedCredit);
       assert.equal(header.genre, "Progressive Rock");
       assert.ok(ini.includes(`charter = ${expectedCredit}\n`));
+      assert.match(ini, /^source = Autochart$/m);
       assert.match(ini, /genre = Progressive Rock/);
       assert.equal(header.autochart_generated_difficulties || "", generatedDifficulties);
       assert.equal(ini.includes("autochart_ai_generated = true"), Boolean(generatedDifficulties));
