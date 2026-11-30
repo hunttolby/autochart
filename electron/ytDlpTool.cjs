@@ -12,6 +12,7 @@ const fsSync = require("fs");
 const https = require("https");
 const path = require("path");
 const { spawn } = require("child_process");
+const { renameWithRetry: renamePathWithRetry } = require("./fileSafety.cjs");
 
 const RELEASES_URL = "https://github.com/yt-dlp/yt-dlp/releases";
 const STATE_FILE = "yt-dlp.json";
@@ -37,20 +38,10 @@ function executableName(tag, platform = process.platform) {
   return platform === "win32" ? `yt-dlp-${safeTag}.exe` : `yt-dlp-${safeTag}`;
 }
 
-const RETRYABLE_FS_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
-
 // On Windows a just-written file can be briefly locked by antivirus or the
 // search indexer; a rename then fails with EPERM/EBUSY until it lets go.
 async function renameWithRetry(from, to, attempts = 10) {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      await fs.rename(from, to);
-      return;
-    } catch (error) {
-      if (attempt >= attempts || !RETRYABLE_FS_CODES.has(error.code)) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
-    }
-  }
+  await renamePathWithRetry(from, to, { attempts });
 }
 
 // GET with redirects. Resolves { response, url } where url is the final URL.

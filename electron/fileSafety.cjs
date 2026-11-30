@@ -13,10 +13,37 @@ const WINDOWS_UNSUPPORTED_FSYNC_CODES = new Set([
   "ENOTSUP",
   "EPERM",
 ]);
+const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 
 function unsupportedFsync(error, { platform = process.platform, directory = false } = {}) {
   return (platform === "win32" && WINDOWS_UNSUPPORTED_FSYNC_CODES.has(error?.code)) ||
     (directory && ["EISDIR", "EINVAL", "ENOTSUP"].includes(error?.code));
+}
+
+// Windows AV, Search Indexer, and OneDrive often hold a short exclusive lock
+// on files or folders just after a write; a bare rename then fails with
+// EPERM/EBUSY until the handle is released. Retry with backoff so project
+// save/export promotion stays reliable under Documents\OneDrive.
+async function renameWithRetry(from, to, {
+  attempts = 15,
+  delayMs = 100,
+  maxDelayMs = 2000,
+  rename = fs.rename,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+} = {}) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      lastError = error;
+      if (attempt >= attempts || !RETRYABLE_RENAME_CODES.has(error?.code)) throw error;
+      const wait = Math.min(maxDelayMs, delayMs * attempt);
+      await sleep(wait);
+    }
+  }
+  throw lastError;
 }
 
 async function fsyncHandle(handle, options) {
@@ -708,7 +735,7 @@ async function promoteStagedFile(temporary, filePath, {
         throw new Error(`${label} destination changed before promotion.`);
       }
       quarantine = path.join(canonicalParent, `.${path.basename(target)}.old-${process.pid}-${crypto.randomUUID()}`);
-      await fs.rename(target, quarantine);
+      await renameWithRetry(target, quarantine);
       const quarantined = await fs.lstat(quarantine);
       quarantineIdentity = identityFromStat(quarantined);
       if (!sameIdentity(identityFromStat(destinationAfter), quarantineIdentity, { includeTimes: false })) {
@@ -718,7 +745,7 @@ async function promoteStagedFile(temporary, filePath, {
             sameDeviceInode(rollbackParent, parentBefore) &&
             (await fs.realpath(canonicalParent)) === canonicalParent
           ) {
-            await fs.rename(quarantine, target);
+            await renameWithRetry(quarantine, target);
             quarantine = null;
           }
         } catch {
@@ -939,6 +966,7 @@ module.exports = {
   removeVerifiedPath,
   readHandle,
   readVerifiedFile,
+  renameWithRetry,
   sameIdentity,
   sameStat,
   streamVerifiedToStaging,
@@ -949,5 +977,7 @@ module.exports = {
   __test: {
     cleanupStrategyForPlatform,
     fsyncHandle,
+    renameWithRetry,
+    RETRYABLE_RENAME_CODES,
   },
 };
