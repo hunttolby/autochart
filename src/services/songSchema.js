@@ -1,6 +1,8 @@
 /** @typedef {'imported-chart' | 'generated'} SongSource */
 /** @typedef {'charted' | 'draft' | 'generating'} SongStatus */
 
+import { withStoredParts } from "../../shared/takeMerge.js";
+
 export const SCHEMA_VERSION = 2;
 export const DEFAULT_DEMUCS_ID = "demucs_default";
 
@@ -10,6 +12,24 @@ export function newSongId() {
 
 export function newVersionId(prefix = "ver") {
   return `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+}
+
+// The source audio a take was charted from (its lead-in). 0.1/0.2 takes kept
+// it in provenance.sourceTransform or the run's settings as well as in meta,
+// so normalizeVersion and makeEditedVersion copy it into meta once.
+export function sourceVariantMeta(version = null) {
+  const meta = version?.meta || {};
+  const transforms = [version?.provenance?.sourceTransform, version?.settings?.generation?.sourceTransform].filter(Boolean);
+  const sourceVariantKey = meta.sourceVariantKey || transforms.find((transform) => transform.key)?.key || "lead-in:0";
+  const keyMs = Number(sourceVariantKey.match(/^lead-in:(\d+)$/)?.[1]) || 0;
+  const leadInSilenceMs = [meta.leadInSilenceMs, ...transforms.map((transform) => transform.leadInSilenceMs)]
+    .map(Number)
+    .find((ms) => Number.isFinite(ms) && ms > 0) || keyMs;
+  return {
+    sourceVariantKey,
+    sourceVariantLabel: meta.sourceVariantLabel || transforms.find((transform) => transform.label)?.label || "No lead-in",
+    leadInSilenceMs,
+  };
 }
 
 function normalizeVersion(raw, fallback = {}) {
@@ -24,6 +44,7 @@ function normalizeVersion(raw, fallback = {}) {
   // latest run would label imported takes with someone else's style.
   const generation = raw ? raw.settings?.generation : fallback.settings?.generation;
   if (generation) normalizedSettings.generation = generation;
+  const provenance = raw?.provenance || fallback.provenance;
   const version = {
     id: raw?.id || fallback.id || newVersionId("ver"),
     name: raw?.name || fallback.name || "Chart Version",
@@ -35,6 +56,7 @@ function normalizeVersion(raw, fallback = {}) {
     settings: normalizedSettings,
     meta: {
       ...rawMeta,
+      ...sourceVariantMeta({ meta: rawMeta, provenance, settings: normalizedSettings }),
       noteCount: rawMeta.noteCount ?? 0,
       durationSec: rawMeta.durationSec ?? 0,
     },
@@ -45,10 +67,10 @@ function normalizeVersion(raw, fallback = {}) {
   if (!chartText && raw?.chart?.hasText) {
     version.chart.hasText = true;
     if (raw.chart.timingKey) version.chart.timingKey = raw.chart.timingKey;
+    // An imported chart's, in place of its text (shared/finalSlots.js).
+    if (Array.isArray(raw.chart.guitarDifficulties)) version.chart.guitarDifficulties = raw.chart.guitarDifficulties;
   }
-  if (raw?.provenance || fallback.provenance) {
-    version.provenance = raw?.provenance || fallback.provenance;
-  }
+  if (provenance) version.provenance = provenance;
   if (raw?.metrics || fallback.metrics) {
     version.metrics = raw?.metrics || fallback.metrics;
   }
@@ -193,6 +215,10 @@ export function createSongFromImport(result) {
         : null,
     },
   };
+  // Vocals from the folder's notes.mid.
+  if (result.vocals) record.parts = { vocals: { imported: result.vocals } };
+  // The notes.mid's tracks the app doesn't open, for the export.
+  if (result.otherTracks) record.otherTracks = result.otherTracks;
   if (result.restore) return restoredRecord(record, result.restore);
   return { ...record, versions: normalizeVersions(record) };
 }
@@ -232,6 +258,11 @@ function restoredRecord(record, { project, activeVersionId, editedChart, dropped
     chart: dropped ? { text: "" } : project.chart?.text ? project.chart : record.chart,
     arrangements: Array.isArray(project.arrangements) ? project.arrangements : [],
     provenance: project.provenance || null,
+    // Drums, bass and vocals takes; the folder's own vocals stay when the
+    // project kept none.
+    parts: { ...(record.parts || {}), ...(project.parts && typeof project.parts === "object" ? project.parts : {}) },
+    ...(project.sections ? { sections: project.sections } : {}),
+    ...(project.otherTracks ? { otherTracks: project.otherTracks } : {}),
     versions,
   };
   return { ...restored, versions: normalizeVersions(restored) };
@@ -279,6 +310,17 @@ export function migrateRecord(raw) {
         : null,
     },
     provenance: raw.provenance || null,
+    // The song's other parts (drums, bass, vocals): { [part]: { takes, slots } }.
+    parts: raw.parts && typeof raw.parts === "object" ? raw.parts : {},
+    // The song's own sections, from a sections-only run (electron/generatedTake.cjs).
+    ...(raw.sections ? { sections: raw.sections } : {}),
+    // The tracks of the song's notes.mid the app doesn't open, kept as they
+    // came for the export (shared/vocalsExport.js keptMidiTracks).
+    ...(raw.otherTracks ? { otherTracks: raw.otherTracks } : {}),
+    // A Library listing's stand-ins for the parts and stems (shared/librarySummary.js).
+    ...(raw.partSummary ? { partSummary: raw.partSummary } : {}),
+    ...(Array.isArray(raw.separatedStemSets) ? { separatedStemSets: raw.separatedStemSets } : {}),
+    ...(raw.coverUrl ? { coverUrl: raw.coverUrl } : {}),
   };
 
   if (raw.audio || raw.albumArt || raw.background) {
@@ -322,9 +364,11 @@ export function mergeSongRecord(existing, patch) {
   if (patch.arrangements) next.arrangements = patch.arrangements;
   if (patch.sourceArtifacts) next.sourceArtifacts = normalizeSourceArtifacts(patch.sourceArtifacts);
   if (patch.assets) next.assets = { ...base.assets, ...patch.assets };
-  const priorBlobs = base._blobs || base._idbBlobs;
-  if (patch._blobs || priorBlobs) {
-    next._blobs = { ...(priorBlobs || {}), ...(patch._blobs || {}) };
+  // A part sent with its takes keeps the ones the stored part has that it
+  // doesn't list (shared/takeMerge.js); removals name theirs.
+  if (patch.parts) next.parts = withStoredParts(patch.parts, base.parts);
+  if (patch._blobs || base._blobs) {
+    next._blobs = { ...(base._blobs || {}), ...(patch._blobs || {}) };
   }
   return next;
 }

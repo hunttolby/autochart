@@ -25,7 +25,7 @@ Options:
   --models-folder <path>    Models/runtime install folder (default: isolated temporary path).
   --cache-folder <path>     Job/cache folder (default: isolated temporary path).
   --projects-folder <path>  Project folder (default: isolated temporary path).
-  --asset-base-url <url>    Asset catalog base URL.
+  --asset-base-url <url>    One download source for every model repo (default: the catalog's pinned repos).
   --hardware <mode>         auto, cuda, webgpu, or cpu. Default: auto.
   --generator <id>          Generator id. Default: the catalog default.
   --custom-model-folder <path>  Folder the Custom generator loads its model from (settings.customModelFolder).
@@ -50,7 +50,8 @@ function parseArgs(argv) {
     cacheFolder: "",
     projectsFolder: "",
     isolationRoot: "",
-    assetBaseUrl: process.env.AUTOCHART_ASSETS_BASE_URL || assetInstaller.DEFAULT_ASSET_BASE_URL,
+    // Empty: each model repo at the catalog's pinned revision.
+    assetBaseUrl: process.env.AUTOCHART_ASSETS_BASE_URL || "",
     hardware: "auto",
     generator: "",
     customModelFolder: "",
@@ -341,7 +342,7 @@ async function installIfNeeded(settings, args) {
   return { settings: runtimeSettings, scan: currentScan, hardware };
 }
 
-async function generationSettings(generatorId, difficulty, seed) {
+async function generationSettings(generator, difficulty, seed) {
   const modulePath = pathToFileURL(path.join(APP_ROOT, "src", "data", "generationSettings.js")).href;
   const generation = await import(modulePath);
   const controls = {
@@ -350,7 +351,9 @@ async function generationSettings(generatorId, difficulty, seed) {
     seedMode: "fixed",
     seed: String(seed),
   };
-  return generation.buildGenerationSettings({ generatorId, controls }).generation;
+  // The generator goes along as in the app, so a model that brings its own
+  // beat finder runs it.
+  return generation.buildGenerationSettings({ generatorId: generator.id, controls, generator }).generation;
 }
 
 function mimeForAudio(filePath) {
@@ -415,7 +418,7 @@ async function runGeneration(userData, settings, args) {
       }
     },
   };
-  const generation = await generationSettings(generator.id, args.difficulty, args.seed);
+  const generation = await generationSettings(generator, args.difficulty, args.seed);
   const jobId = randomUUID();
   const result = await withGenerationTimeout(jobId, sender, args.generationTimeoutSeconds, () => engineManager.generateChart(
     userData,
@@ -431,7 +434,6 @@ async function runGeneration(userData, settings, args) {
       difficulty: args.difficulty,
       style: "default",
       intensity: 0.5,
-      stripSustains: false,
       generation,
       metadata: {
         title: "Autochart Smoke Demo",

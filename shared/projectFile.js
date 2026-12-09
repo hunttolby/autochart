@@ -50,6 +50,11 @@ function portable(value) {
     const out = {};
     for (const [key, item] of Object.entries(value)) {
       if (key === "cache" || key === "identity") continue;
+      // Kept notes.mid tracks hold only their own bytes (base64), no paths.
+      if (key === "otherTracks") {
+        out[key] = item;
+        continue;
+      }
       const next = portable(item);
       if (next !== undefined) out[key] = next;
     }
@@ -84,7 +89,8 @@ export function versionLeadInMs(version = null) {
 // audioLeadInMs - versionLeadInMs(version).
 export function audioLeadInMs(record, version = null) {
   const versions = Array.isArray(record?.versions) ? record.versions.filter(Boolean) : [];
-  return Math.max(versionLeadInMs(version), ...versions.map((v) => versionLeadInMs(v)));
+  const partTakes = Object.values(record?.parts || {}).flatMap((part) => (Array.isArray(part?.takes) ? part.takes.filter(Boolean) : []));
+  return Math.max(versionLeadInMs(version), ...[...versions, ...partTakes].map((v) => versionLeadInMs(v)));
 }
 
 // The separation a take was charted from: its record item, else the
@@ -118,9 +124,44 @@ export function exportableTables(record, version) {
     .map(([stemSet, set]) => ({ stemSet, path: String(set.melTables.path) }));
 }
 
+// The parts a project file carries besides guitar: their takes, final slots,
+// imported takes removed or renamed, and the vocals' lyrics.
+const PROJECT_PARTS = ["drums", "bass", "vocals"];
+
+function exportedParts(parts) {
+  const out = {};
+  for (const part of PROJECT_PARTS) {
+    if (parts?.[part] && typeof parts[part] === "object") out[part] = parts[part];
+  }
+  return out;
+}
+
+// The part stems an export can write (stemSplit.js chartedStems). With them,
+// the folder's song audio is the song minus those parts.
+const SONG_STEMS = ["guitar", "bass", "drums", "vocals"];
+const SONG_STEM_EXTS = [".ogg", ".wav"];
+
+// The stem files a reopened export adds back to its song audio to get the
+// whole song: { stems: [file names], missing: [stem names] }, or null when
+// the export wrote the song whole. fileNames: the folder's files.
+export function songStemFiles(file, fileNames) {
+  const listed = Array.isArray(file?.songStems) ? file.songStems.filter((name) => SONG_STEMS.includes(name)) : [];
+  if (!listed.length) return null;
+  const names = (fileNames || []).map((name) => String(name));
+  const stems = [];
+  const missing = [];
+  for (const stem of listed) {
+    const found = SONG_STEM_EXTS.map((ext) => names.find((name) => name.toLowerCase() === `${stem}${ext}`)).find(Boolean);
+    if (found) stems.push(found);
+    else missing.push(stem);
+  }
+  return { stems, missing };
+}
+
 // autochart.json for an export of `version` with this notes.chart text.
-// stemSets: the tables files written beside it.
-export async function buildProjectFile(record, { version = null, chartText, stemSets = [] }) {
+// stemSets: the tables files written beside it. songStems: the part stems
+// written as their own files, which the song audio leaves out.
+export async function buildProjectFile(record, { version = null, chartText, stemSets = [], songStems = [] }) {
   const project = portable({
     source: record.source,
     status: record.status,
@@ -131,6 +172,9 @@ export async function buildProjectFile(record, { version = null, chartText, stem
     versions: record.versions || [],
     arrangements: record.arrangements || [],
     provenance: record.provenance || null,
+    parts: exportedParts(record.parts),
+    sections: record.sections || null,
+    otherTracks: record.otherTracks || null,
   });
   return JSON.stringify({
     format: FORMAT,
@@ -140,6 +184,7 @@ export async function buildProjectFile(record, { version = null, chartText, stem
     // The exported audio's lead-in, which every take fits.
     leadInSilenceMs: audioLeadInMs(record, version),
     tables: Object.fromEntries(stemSets.map((stemSet) => [stemSet, tablesFileName(stemSet)])),
+    ...(songStems.length ? { songStems: songStems.filter((name) => SONG_STEMS.includes(name)) } : {}),
     project,
   }, null, 1);
 }
@@ -179,6 +224,8 @@ function onExportedAudio(version, delayMs) {
     },
     ...(delayed.ticks ? { chart: { ...version.chart, text: delayed.chartText } } : {}),
     ...(delayed.ticks && version.editHistory ? { editHistory: delayEditHistory(version.editHistory, delayed.ticks) } : {}),
+    // A vocals take's notes move by its Offset.
+    ...(delayMs > 0 && version.vocals ? { vocals: { ...version.vocals, offset: (Number(version.vocals.offset) || 0) + delayMs / 1000 } } : {}),
   };
   if (!versionLeadInMs(version)) return next;
   if (version.provenance) {
@@ -225,25 +272,59 @@ function delayEditHistory(history, ticks) {
 // take comes back on the exported audio, moved later by any lead-in it lacks;
 // only takes charted with more lead-in than the audio holds (from exports
 // made before every take fit the audio) stay out. A notes.chart changed since
-// the export comes back as a new take.
+// the export comes back as a new take; chartText null is a folder whose chart
+// is a notes.mid, which is read as the export wrote it.
 // Returns { project, activeVersionId, editedChart, dropped }.
 export async function restoreProject(file, chartText) {
   const exportedLeadIn = leadInMs(file.leadInSilenceMs);
   const all = Array.isArray(file.project.versions) ? file.project.versions.filter((v) => v && v.id) : [];
   const kept = all.filter((version) => versionLeadInMs(version) <= exportedLeadIn);
   const versions = kept.map((version) => onExportedAudio(version, exportedLeadIn - versionLeadInMs(version)));
-  const editedChart = (await sha256Text(chartText)) !== file.chartSha256;
+  const editedChart = chartText != null && (await sha256Text(chartText)) !== file.chartSha256;
   const exportedId = versions.some((v) => v.id === file.exportedVersionId) ? file.exportedVersionId : null;
   // The project's own chart: the one it was imported with (no lead-in), or a
   // generated project's first take.
   const chart = file.project.chart;
   const twin = chart?.text ? all.find((version) => version.chart?.text === chart.text) : null;
   const chartDelay = exportedLeadIn - (twin ? versionLeadInMs(twin) : 0);
+  // The parts' takes come back the same way.
+  const parts = {};
+  for (const part of PROJECT_PARTS) {
+    const saved = file.project.parts?.[part];
+    if (!saved || typeof saved !== "object") continue;
+    const takes = (Array.isArray(saved.takes) ? saved.takes : [])
+      .filter((take) => take && take.id && versionLeadInMs(take) <= exportedLeadIn)
+      .map((take) => onExportedAudio(take, exportedLeadIn - versionLeadInMs(take)));
+    parts[part] = { ...saved, takes };
+  }
+  // The vocals a notes.mid import brought play with the imported chart, which
+  // moves later by the lead-in it lacked.
+  const importedVocals = parts.vocals?.imported;
+  if (importedVocals?.lines) {
+    const imported = all.find((version) => version.source === "imported-chart" && version.chart?.text);
+    const delayMs = exportedLeadIn - (imported ? versionLeadInMs(imported) : 0);
+    if (delayMs > 0) {
+      parts.vocals = { ...parts.vocals, imported: { ...importedVocals, offset: (Number(importedVocals.offset) || 0) + delayMs / 1000 } };
+    }
+  }
+  // The song's sections are in seconds of its audio, which now starts with
+  // the lead-in.
+  const sections = file.project.sections;
   return {
     project: {
       ...file.project,
       chart: chart?.text && chartDelay > 0 ? { ...chart, text: delayChart(chart.text, chartDelay).chartText } : chart,
       versions,
+      parts,
+      sections: Array.isArray(sections?.list)
+        ? { ...sections, list: sections.list.map((section) => ({ ...section, timeSec: Number(section.timeSec) + exportedLeadIn / 1000 })) }
+        : null,
+      // So are the notes.mid tracks kept as they came: they were charted
+      // with that much less lead-in than the audio now holds, so the next
+      // export moves them later by it (vocalsExport.js keptMidiTracks).
+      otherTracks: file.project.otherTracks?.tracks
+        ? { ...file.project.otherTracks, leadInMs: (Number(file.project.otherTracks.leadInMs) || 0) - exportedLeadIn }
+        : null,
     },
     activeVersionId: exportedId,
     editedChart,

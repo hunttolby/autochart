@@ -2,7 +2,10 @@
 
 import { parseChart } from "../lib/chart/parseChart.js";
 import { buildPlayableTrack } from "../lib/chart/tempoMap.js";
+import { importedGuitarTakeId, isGuitarTake, isImportedGuitarTake, withImportedGuitarTakes } from "../../shared/finalSlots.js";
+import { partTakeCount } from "../../shared/partTracks.js";
 import { coverArtSeed } from "../lib/coverArt/render.js";
+import { trackSave } from "./pendingSaves.js";
 import {
   createSongFromImport,
   mergeSongRecord,
@@ -12,9 +15,10 @@ import {
 import {
   electronFiles,
   electronLibrary,
-  hasElectronLibrary as bridgeHasElectronLibrary,
+  hasElectronLibrary,
   isWebApp,
 } from "./runtimeBridge.js";
+import { probeAudioUrlDuration, shouldStreamAudio } from "./audioStreamPolicy.js";
 
 const DB_NAME = "autochart";
 const DB_VERSION = 2;
@@ -26,19 +30,20 @@ const INLINE_ASSET_LIMITS = {
   "background-video": 64 * 1024 * 1024,
 };
 
-function hasElectronLibrary() {
-  return bridgeHasElectronLibrary();
-}
-
 async function blobToPayload(blob, fallbackName, fallbackMime, role) {
   if (!blob) return null;
-  // A file the main process downloaded (YouTube import) arrives already
-  // registered: { libraryAssetToken, name, type }.
-  if (blob.libraryAssetToken) {
+  // Audio the main process made and already handed back as a file
+  // capability (stem mix, or a YouTube download).
+  const grantedToken = typeof blob.selectedFileToken === "string"
+    ? blob.selectedFileToken
+    : typeof blob.libraryAssetToken === "string"
+      ? blob.libraryAssetToken
+      : "";
+  if (grantedToken) {
     return {
       name: blob.name || fallbackName,
       mime: blob.type || fallbackMime,
-      source: { kind: "selected-file", token: blob.libraryAssetToken },
+      source: { kind: "selected-file", token: grantedToken },
     };
   }
   const capability = await electronFiles()?.registerLibraryAsset?.(blob, role);
@@ -190,36 +195,19 @@ function rowStore(mode, op) {
 function idbPut(record) {
   const migrated = migrateRecord(record);
   const toStore = stripBlobs(migrated);
-  if (migrated._blobs) {
-    toStore._idbBlobs = migrated._blobs;
-  } else if (record._idbBlobs) {
-    toStore._idbBlobs = record._idbBlobs;
-  }
+  if (migrated._blobs) toStore._idbBlobs = migrated._blobs;
   return rowStore("readwrite", (s) => s.put(toStore));
 }
 
+// migrateRecord reads the stored _idbBlobs into _blobs.
 function idbGetAll() {
-  return rowStore("readonly", (s) => s.getAll()).then((rows) =>
-    (rows || []).map((row) => {
-      const rec = migrateRecord(row);
-      if (row._idbBlobs) rec._blobs = row._idbBlobs;
-      return rec;
-    })
-  );
+  return rowStore("readonly", (s) => s.getAll()).then((rows) => (rows || []).map((row) => migrateRecord(row)));
 }
 
 function idbGet(id) {
-  return rowStore("readonly", (s) => s.get(id)).then((row) => {
-    if (!row) return null;
-    const rec = migrateRecord(row);
-    if (row._idbBlobs) rec._blobs = row._idbBlobs;
-    return rec;
-  });
+  return rowStore("readonly", (s) => s.get(id)).then((row) => (row ? migrateRecord(row) : null));
 }
 
-function idbDelete(id) {
-  return rowStore("readwrite", (s) => s.delete(id));
-}
 
 // --- Public API ---
 
@@ -287,25 +275,23 @@ async function getElectronAssetUrl(id, fileName) {
 // The audio's own length in seconds, or 0 when it can't be read. Most projects
 // have no length saved.
 export async function readSongAudioSeconds(record) {
-  if (!hasElectronLibrary()) return 0;
-  const url = await getElectronAssetUrl(record?.id, record?.assets?.audio);
+  const url = await getRecordAudioUrl(record);
   if (!url) return 0;
-  return new Promise((resolve) => {
-    const audio = new Audio();
-    const finish = (seconds) => {
-      clearTimeout(timer);
-      audio.onloadedmetadata = null;
-      audio.onerror = null;
-      audio.removeAttribute("src");
-      audio.load();
-      resolve(seconds);
-    };
-    const timer = setTimeout(() => finish(0), 5000);
-    audio.preload = "metadata";
-    audio.onloadedmetadata = () => finish(Number.isFinite(audio.duration) ? audio.duration : 0);
-    audio.onerror = () => finish(0);
-    audio.src = url;
-  });
+  return probeAudioUrlDuration(url);
+}
+
+// A streamable URL for the record's audio: an autochart-media:// asset URL in
+// Electron, a cached blob: URL in the browser. Cheap to make — no bytes are
+// read — so callers can always have one and fall back to it when a whole-file
+// decode is not wanted or fails.
+export async function getRecordAudioUrl(rec) {
+  if (!rec) return null;
+  if (hasElectronLibrary() && rec.assets?.audio) {
+    return getElectronAssetUrl(rec.id, rec.assets.audio);
+  }
+  const blob = rec._blobs?.audio?.blob || rec._blobs?.audio;
+  if (!blob) return null;
+  return cachedObjectUrl(cacheKey(rec.id, "audio", "idb"), [blob], blob.type || mimeFromFile(rec.assets?.audio, "audio/ogg"));
 }
 
 export async function getProjectDeletionDetails(id) {
@@ -334,7 +320,7 @@ export async function deleteProjectRecord(id, expectedPath, expectedTitle) {
   ) {
     throw new Error("The confirmed project details no longer match the project being deleted.");
   }
-  await idbDelete(id);
+  await rowStore("readwrite", (s) => s.delete(id));
   return { ok: true, path: details.path, disposition: "delete" };
 }
 
@@ -343,18 +329,44 @@ export async function deleteProjectRecord(id, expectedPath, expectedTitle) {
  * @param {string} id
  * @param {object} patch - meta, settings, chart, assets, _blobs
  */
-export async function updateSongRecord(id, patch) {
+// Every patch is tracked so closing the app waits for it to land.
+export function updateSongRecord(id, patch) {
+  return trackSave(patchSongRecord(id, patch));
+}
+
+// Browser storage has no main process queue: a patch is a read, a merge and a
+// write, so two at once would lose one of them. They run in turn, per song; a
+// failed one doesn't stop the next.
+const patchQueues = new Map();
+
+function queuePatch(id, run) {
+  const previous = patchQueues.get(id) || Promise.resolve();
+  const task = previous.then(run);
+  const settled = task.then(() => {}, () => {});
+  patchQueues.set(id, settled);
+  settled.then(() => {
+    if (patchQueues.get(id) === settled) patchQueues.delete(id);
+  });
+  return task;
+}
+
+async function patchSongRecord(id, patch) {
+  // Which takes the save removed: a replaced list can't say, and the record
+  // keeps it out of song.json (electron/libraryStore.cjs patchSong reads it).
+  const { removedVersions = [], ...rest } = patch;
   if (hasElectronLibrary() && electronLibrary().patchSong) {
-    const payload = await prepareElectronPayload({ ...patch, id });
+    const payload = await prepareElectronPayload({ ...rest, id });
     // Send only the requested fields. Sending a stale whole record for a
     // favorite toggle can overwrite a take committed by background generation.
-    payload.record = { ...stripBlobs(patch), id };
+    payload.record = { ...stripBlobs(rest), id, ...(removedVersions.length ? { removedVersions } : {}) };
     return migrateRecord(await electronLibrary().patchSong(payload));
   }
-  const existing = await getSongRecord(id);
-  if (!existing) throw new Error("Project not found in library storage.");
-  const merged = mergeSongRecord(existing, patch);
-  return saveSongRecord(merged);
+  return queuePatch(id, async () => {
+    const existing = await getSongRecord(id);
+    if (!existing) throw new Error("Project not found in library storage.");
+    const merged = mergeSongRecord(existing, rest);
+    return saveSongRecord(merged);
+  });
 }
 
 export async function setSongFavorite(id, favorite) {
@@ -391,13 +403,15 @@ export function revokeCoverUrl(id) {
 
 async function resolveCoverUrl(rec) {
   if (hasElectronLibrary() && rec.assets?.albumArt) {
+    // A Library listing comes with it.
+    if (rec.coverUrl) return rec.coverUrl;
     const key = assetCacheKey(rec, "cover", rec.assets.albumArt);
     if (assetUrlCache.has(key)) return assetUrlCache.get(key);
     const url = await getElectronAssetUrl(rec.id, rec.assets.albumArt);
     assetUrlCache.set(key, url);
     return url;
   }
-  const blob = rec._blobs?.albumArt || rec._idbBlobs?.albumArt;
+  const blob = rec._blobs?.albumArt;
   if (!blob) return null;
   const key = assetCacheKey(rec, "cover", "idb");
   return cachedObjectUrl(key, [blob], blob.type || "image/png");
@@ -406,8 +420,8 @@ async function resolveCoverUrl(rec) {
 // One formatter for every card; building one per call is slow for a big library.
 const ADDED_DATE = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" });
 
-export async function recordToCard(rec) {
-  const r = migrateRecord(rec);
+// `rec` is a migrated record, as getAllSongRecords gives them.
+export async function recordToCard(r) {
   const m = r.meta || {};
   const s = r.settings || {};
   return {
@@ -418,7 +432,8 @@ export async function recordToCard(rec) {
     year: m.year || "",
     genre: m.genre || "",
     charter: m.charter || "Imported",
-    takes: (r.versions || []).length,
+    // Guitar takes (an imported chart's difficulties too) and the parts' takes.
+    takes: withImportedGuitarTakes(r.versions || []).filter(isGuitarTake).length + partTakeCount(r),
     added: ADDED_DATE.format(new Date(r.createdAt)),
     status: r.status || "charted",
     fav: Boolean(r.meta?.favorite),
@@ -439,26 +454,35 @@ export async function loadCoverBlob(rec) {
     if (!response.ok) throw new Error("Album art could not be loaded.");
     return response.blob();
   }
-  return rec._blobs?.albumArt || rec._idbBlobs?.albumArt || null;
+  return rec._blobs?.albumArt || null;
 }
 
 async function loadAudioBuffer(rec) {
   if (hasElectronLibrary() && rec.assets?.audio) {
-    // GameEngine currently uses WebAudio decodeAudioData, so playback still
-    // needs one complete ArrayBuffer. The main-process media policy caps saved
-    // audio at 512 MB; unlike persistence, this read is required for playback.
+    // Short songs play through WebAudio decodeAudioData, which needs one
+    // complete ArrayBuffer. Long songs stream from their asset URL instead
+    // (see recordToImported), so this read is skipped for them. The
+    // main-process media policy caps saved audio at 512 MB; unlike
+    // persistence, this read is required for buffer-mode playback only.
     const url = await getElectronAssetUrl(rec.id, rec.assets.audio);
     const response = await fetch(url);
     if (!response.ok) throw new Error("Audio asset could not be loaded.");
     return response.arrayBuffer();
   }
-  const blob = rec._blobs?.audio || rec._idbBlobs?.audio;
+  const blob = rec._blobs?.audio;
   if (!blob) throw new Error("Audio asset missing for this project.");
   return blob.arrayBuffer();
 }
 
+// Raw encoded bytes of a project's audio, loaded on demand for the operations
+// that genuinely need them (waveform decode, stem rendering, generation
+// input). Streaming-mode playback never calls this.
+export async function loadRecordAudioBuffer(rec) {
+  return loadAudioBuffer(migrateRecord(rec));
+}
+
 function audioFileForProject(rec, audioBuffer, audioSource) {
-  const blob = rec._blobs?.audio || rec._idbBlobs?.audio;
+  const blob = rec._blobs?.audio?.blob || rec._blobs?.audio;
   if (blob) return blob;
   if (hasElectronLibrary() && audioSource) {
     return {
@@ -468,6 +492,7 @@ function audioFileForProject(rec, audioBuffer, audioSource) {
       stored: true,
     };
   }
+  if (!audioBuffer) return null;
   return new Blob([audioBuffer], {
     type: mimeFromFile(rec.assets?.audio, "application/octet-stream"),
   });
@@ -475,7 +500,7 @@ function audioFileForProject(rec, audioBuffer, audioSource) {
 
 async function resolveBackground(rec) {
   const bg = rec.assets?.background;
-  const legacy = rec._blobs?.background || rec._idbBlobs?.background;
+  const legacy = rec._blobs?.background;
   if (!bg?.file && !legacy) return null;
 
   if (hasElectronLibrary() && bg?.file) {
@@ -503,38 +528,81 @@ async function resolveBackground(rec) {
 }
 
 // Refreshing takes after a chart-only save does not need to reload song media.
+// An imported chart comes with a guitar take for each difficulty it charts
+// (shared/finalSlots.js withImportedGuitarTakes).
 export function playableVersionsFromRecord(rec) {
+  return readVersionsFromRecord(rec).playable;
+}
+
+// The record's takes split into those that play and those that don't (no
+// chart, or one that can't be read). The second are never shown, but a save
+// writes them back so they aren't lost (versionsForSave).
+export function readVersionsFromRecord(rec) {
   const r = migrateRecord(rec);
-  const versions = [];
-  for (const version of r.versions || []) {
-    const chartText = version.chart?.text;
-    if (!chartText) continue;
+  const playable = [];
+  const unplayable = [];
+  for (const version of withImportedGuitarTakes(r.versions || [])) {
+    if (!version.chart?.text) {
+      unplayable.push(version);
+      continue;
+    }
     try {
-      const chart = parseChart(chartText);
-      let chosen = version.settings?.difficulty || r.settings?.difficulty || "expert";
-      if (!chart.tracks[chosen]) {
-        const order = ["expert", "hard", "medium", "easy"];
-        chosen = order.find((d) => chart.tracks[d]) || Object.keys(chart.tracks)[0];
-      }
-      const track = buildPlayableTrack(chart, chosen);
-      versions.push({
-        ...version,
-        difficulty: chosen,
-        noteCount: version.meta?.noteCount || track.notes.length,
-        track,
-      });
+      playable.push(playableVersion(version, r.settings?.difficulty));
     } catch (err) {
       console.warn("[library] Skipping invalid chart version:", version.id, err);
+      unplayable.push(version);
     }
   }
+  return { playable, unplayable };
+}
 
-  return versions;
+// A take as song.json keeps it: without what playing it added. The imported
+// chart's guitar takes come from the chart itself and aren't saved.
+export function versionForSave(version) {
+  if (!version || isImportedGuitarTake(version)) return null;
+  const { track, difficulty, noteCount, ...rest } = version;
+  return rest;
+}
+
+// The takes a save writes: those listed, then the ones that couldn't be read
+// when the project was loaded. Those never show, so they can't have been
+// removed here, and leaving them out would delete them from song.json.
+export function versionsForSave(list, unplayable = []) {
+  const saved = list.map(versionForSave).filter(Boolean);
+  const ids = new Set(saved.map((version) => version.id));
+  return [...saved, ...unplayable.filter((version) => !ids.has(version.id)).map(versionForSave).filter(Boolean)];
+}
+
+// A take with its chart read into a playable track. `songDifficulty`: the
+// song's own, for a take that names none. Throws on a chart that can't be read.
+export function playableVersion(version, songDifficulty) {
+  const chart = parseChart(version.chart.text);
+  let chosen = version.settings?.difficulty || songDifficulty || "expert";
+  if (!chart.tracks[chosen]?.notes.length) {
+    const order = ["expert", "hard", "medium", "easy"];
+    // A chart with no guitar part keeps the asked difficulty: its track
+    // comes back empty.
+    chosen = order.find((d) => chart.tracks[d]?.notes.length) || order.find((d) => chart.tracks[d]) || chosen;
+  }
+  const track = buildPlayableTrack(chart, chosen);
+  return {
+    ...version,
+    difficulty: chosen,
+    noteCount: version.meta?.noteCount || track.notes.length,
+    track,
+  };
 }
 
 export async function recordToImported(rec, { audioBuffer: providedAudioBuffer = null } = {}) {
   const r = migrateRecord(rec);
-  const versions = playableVersionsFromRecord(r);
-  const activeId = r.settings?.activeVersionId || versions[0]?.id;
+  const { playable: versions, unplayable: unplayableVersions } = readVersionsFromRecord(r);
+  // The imported chart opens on its guitar take for the song's difficulty.
+  let activeId = r.settings?.activeVersionId || versions[0]?.id;
+  const activeImported = versions.find((v) => v.id === activeId && v.source === "imported-chart" && !v.importedFrom);
+  if (activeImported) {
+    const takes = versions.filter((v) => v.importedFrom === activeImported.id);
+    activeId = (takes.find((v) => v.id === importedGuitarTakeId(r.meta?.difficulty || activeImported.settings?.difficulty)) || takes[takes.length - 1] || activeImported).id;
+  }
   const activeVersion = versions.find((v) => v.id === activeId) || versions[0];
   const chartText = activeVersion?.chart?.text || r.chart?.text || "";
 
@@ -544,22 +612,34 @@ export async function recordToImported(rec, { audioBuffer: providedAudioBuffer =
   let track = activeVersion?.track;
   if (!track && chartText) {
     const chart = parseChart(chartText);
-    if (!chart.tracks[chosen]) {
+    if (!chart.tracks[chosen]?.notes.length) {
       const order = ["expert", "hard", "medium", "easy"];
-      chosen = order.find((d) => chart.tracks[d]) || Object.keys(chart.tracks)[0];
+      chosen = order.find((d) => chart.tracks[d]?.notes.length) || order.find((d) => chart.tracks[d]) || chosen;
     }
     track = buildPlayableTrack(chart, chosen);
   }
   const audioSource = r.assets?.audio
     ? await getStoredAssetSource(r.id, r.assets.audio)
     : null;
+  // A streamable URL is cheap (no bytes read), so it is always available:
+  // long songs play through it directly, and short songs can fall back to it
+  // if a whole-file decode fails. The encoded size comes from the stored
+  // asset source (Electron) or the blob (browser); the duration from a
+  // metadata-only probe of the URL.
+  const audioUrl = await getRecordAudioUrl(r);
+  const audioBytes = audioSource?.size ?? (r._blobs?.audio?.size || 0);
+  const audioDurationSeconds = audioUrl ? await probeAudioUrlDuration(audioUrl) : 0;
+  const streamAudio = Boolean(audioUrl) && shouldStreamAudio({ size: audioBytes, durationSeconds: audioDurationSeconds });
   // Source replacement has already read the selected file for immediate
   // playback. Reuse that buffer after reloading the persisted record instead
   // of retaining a second complete copy of a potentially large media file.
-  const audioBuffer = providedAudioBuffer || await loadAudioBuffer(r);
+  // A song that streams (long or large) is not read into an ArrayBuffer at
+  // all — its playback goes through audioUrl, and raw bytes stay available
+  // on demand through loadRecordAudioBuffer.
+  const audioBuffer = providedAudioBuffer || (streamAudio ? null : await loadAudioBuffer(r));
   const audioFile = audioFileForProject(r, audioBuffer, audioSource);
   const albumUrl =
-    r.assets?.albumArt || r._blobs?.albumArt || r._idbBlobs?.albumArt
+    r.assets?.albumArt || r._blobs?.albumArt
       ? await resolveCoverUrl(r)
       : null;
   const background = await resolveBackground(r);
@@ -570,10 +650,22 @@ export async function recordToImported(rec, { audioBuffer: providedAudioBuffer =
     settings,
     track,
     versions,
+    unplayableVersions,
     arrangements: r.arrangements || [],
     sourceArtifacts: r.sourceArtifacts || {},
+    parts: r.parts || {},
+    // The song's own sections (a model's sections pass), for songs whose
+    // guitar take names none.
+    sections: r.sections || null,
     activeVersionId: activeVersion?.id || null,
     audioBuffer,
+    // Streamable playback URL (autochart-media:// in Electron, blob: in the
+    // browser); null only when the project has no audio at all.
+    audioUrl,
+    // True when the song is long/large enough to play via the streaming
+    // <audio> path instead of decodeAudioData.
+    streamAudio,
+    audioDurationSeconds,
     audioFile,
     audioSource,
     audioName: audioFile?.name || r.assets?.audio || "audio.bin",

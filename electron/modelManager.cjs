@@ -2,6 +2,7 @@ const fs = require("fs/promises");
 const path = require("path");
 const crypto = require("crypto");
 const runtimeSelection = require("./runtimeSelection.cjs");
+const modelCatalog = require("../shared/modelCatalog.js");
 
 const APP_ROOT = path.resolve(__dirname, "..");
 const ENGINE_ROOT = path.join(APP_ROOT, "engine");
@@ -22,10 +23,6 @@ function plainObject(value) {
 
 function supportsCurrentPlatform(item) {
   return runtimeSelection.supportsPlatformAndArchitecture(item, CURRENT_PLATFORM, process.arch);
-}
-
-function supportsCurrentPlatformOnly(item) {
-  return runtimeSelection.supportsPlatform(item, CURRENT_PLATFORM);
 }
 
 function uniquePush(list, value) {
@@ -97,26 +94,172 @@ function fileCandidates(filePath, roots) {
   return candidates;
 }
 
-// Digests of verified files, keyed by path. Each entry is reused only while the
-// file's stat signature is unchanged, so a replaced or edited file is hashed
-// again; scans otherwise re-read ~700 MB of graphs on every page visit.
+// Digests of verified files, keyed by resolved path. Each entry is reused only
+// while the file's stat signature is unchanged, so a replaced or edited file
+// is hashed again. The map is enough on its own (tests, one-shot scripts).
+// The app points setDigestCacheFile at a JSON file in user data so the next
+// launch skips the hash; a missing or unreadable file just means hashing again.
 const digestCache = new Map();
+// path + signature -> in-flight hash, so overlapping scans read each file once.
+const digestInflight = new Map();
+let digestCachePath = "";
+let digestEpoch = 0;
+let digestDirty = false;
+let digestLoad = Promise.resolve();
+let persistChain = Promise.resolve();
+let persistTimer = null;
+let persistScheduled = false;
 
-function statSignature(stat) {
-  return `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.ino}`;
+function setDigestCacheFile(filePath) {
+  const next = filePath ? path.resolve(String(filePath)) : "";
+  if (next === digestCachePath) return;
+  digestCachePath = next;
+  digestEpoch += 1;
+  const epoch = digestEpoch;
+  digestLoad = next ? readDigestFile(next, epoch) : Promise.resolve();
+}
+
+async function readDigestFile(filePath, epoch) {
+  try {
+    const raw = JSON.parse(await fs.readFile(filePath, "utf8"));
+    const entries = raw?.entries;
+    if (!entries || typeof entries !== "object" || Array.isArray(entries)) return;
+    if (epoch !== digestEpoch) return;
+    for (const [fileKey, entry] of Object.entries(entries)) {
+      if (epoch !== digestEpoch) return;
+      if (!fileKey || !entry || typeof entry.signature !== "string" || typeof entry.digest !== "string") continue;
+      if (!/^[a-f0-9]{64}$/i.test(entry.digest)) continue;
+      if (!digestCache.has(fileKey)) digestCache.set(fileKey, { signature: entry.signature, digest: entry.digest });
+    }
+  } catch {
+    // Missing or corrupt: the next scan hashes the files and writes a new cache.
+  }
+}
+
+async function writeDigestCache() {
+  if (!digestCachePath) return;
+  const epoch = digestEpoch;
+  const target = digestCachePath;
+  const entries = {};
+  for (const [fileKey, entry] of digestCache) {
+    if (entry?.signature && entry?.digest) entries[fileKey] = { signature: entry.signature, digest: entry.digest };
+  }
+  const dir = path.dirname(target);
+  await fs.mkdir(dir, { recursive: true });
+  const temporary = path.join(dir, `.${path.basename(target)}.${process.pid}.tmp`);
+  try {
+    await fs.writeFile(temporary, `${JSON.stringify({ version: 1, entries })}\n`, "utf8");
+    if (epoch !== digestEpoch || digestCachePath !== target) {
+      await fs.rm(temporary, { force: true });
+      return;
+    }
+    await fs.rename(temporary, target);
+  } catch (err) {
+    await fs.rm(temporary, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+function enqueueDigestWrite() {
+  if (!digestCachePath) return persistChain;
+  if (persistScheduled) return persistChain;
+  persistScheduled = true;
+  persistChain = persistChain.then(async () => {
+    try {
+      while (digestDirty && digestCachePath) {
+        digestDirty = false;
+        try {
+          await writeDigestCache();
+        } catch {
+          digestDirty = true;
+          break;
+        }
+      }
+    } finally {
+      persistScheduled = false;
+    }
+  }).catch(() => {
+    persistScheduled = false;
+  });
+  return persistChain;
+}
+
+function scheduleDigestPersist() {
+  if (!digestCachePath) return;
+  digestDirty = true;
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    enqueueDigestWrite();
+  }, 200);
+}
+
+async function flushDigestCache() {
+  if (!digestCachePath) return;
+  try {
+    await digestLoad;
+  } catch {
+    // The load already ignores a bad file.
+  }
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (!digestDirty && !persistScheduled) return;
+  try {
+    await enqueueDigestWrite();
+  } catch {
+    // A cache that can't be saved is hashed again next launch.
+  }
 }
 
 function clearDigestCache() {
+  digestEpoch += 1;
   digestCache.clear();
+  digestInflight.clear();
+  digestDirty = false;
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (!digestCachePath) return;
+  const target = digestCachePath;
+  const epoch = digestEpoch;
+  // After any write already in flight, so its rename can't land past the
+  // removal and leave a stale cache file behind. A write that became due
+  // again meanwhile holds fresher entries, so the file stays for it.
+  digestLoad = Promise.resolve(digestLoad)
+    .then(() => persistChain)
+    .then(async () => {
+      if (epoch !== digestEpoch || digestCachePath !== target) return;
+      if (digestDirty || persistScheduled) return;
+      await fs.rm(target, { force: true });
+    })
+    .catch(() => {});
 }
 
 async function cachedSha256(filePath, stat) {
-  const signature = statSignature(stat);
-  const cached = digestCache.get(filePath);
+  await digestLoad;
+  const resolved = path.resolve(filePath);
+  const signature = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.ino}`;
+  const cached = digestCache.get(resolved);
   if (cached?.signature === signature) return cached.digest;
-  const digest = await sha256(filePath);
-  digestCache.set(filePath, { signature, digest });
-  return digest;
+  const key = `${resolved}\0${signature}`;
+  const existing = digestInflight.get(key);
+  if (existing) return existing;
+  const epoch = digestEpoch;
+  const pending = sha256(resolved).then((digest) => {
+    if (epoch === digestEpoch) {
+      digestCache.set(resolved, { signature, digest });
+      scheduleDigestPersist();
+    }
+    return digest;
+  });
+  digestInflight.set(key, pending);
+  pending.finally(() => {
+    if (digestInflight.get(key) === pending) digestInflight.delete(key);
+  }).catch(() => {});
+  return pending;
 }
 
 async function sha256(filePath) {
@@ -270,13 +413,20 @@ function requirementIdsForGenerator(generatorRequirements, generatorId, settings
   return requirementIdsForMode(object.default, settings);
 }
 
-function packSupportsCurrentPlatform(pack) {
-  return runtimeSelection.supportsPlatformAndArchitecture(pack, CURRENT_PLATFORM, process.arch);
+// ids with every component they require (the stem model, mel features, the
+// beat finder), requirements first. Ids the catalog doesn't know stay, so
+// they're reported missing.
+function withRequiredComponents(catalog, ids) {
+  const byId = catalogComponentsById(catalog);
+  const known = ids.filter((id) => byId.has(id));
+  const closure = modelCatalog.componentClosure(catalog, known, { byId });
+  return [...closure, ...ids.filter((id) => !byId.has(id))];
 }
 
-function selectStandardPack(packs, catalog, settings = {}) {
-  return runtimeSelection.selectPack(packs, catalog, settings, { platform: CURRENT_PLATFORM });
+function generatorRequirementIds(catalog, generatorId, settings = {}) {
+  return withRequiredComponents(catalog, requirementIdsForGenerator(plainObject(catalog.generatorRequirements), generatorId, settings));
 }
+
 
 // Free bytes where a folder is, or will be once it's created. Null if unknown.
 async function freeBytesAt(folder) {
@@ -294,15 +444,124 @@ async function freeBytesAt(folder) {
   }
 }
 
-// Bytes a pack takes on disk: models sharing a file each keep their own copy,
-// so this can be more than its download.
+// Bytes a pack takes on disk with the components it requires: a file the
+// same as another's is linked to it where the disk allows, so it counts once.
 function packInstallBytes(pack, catalog) {
-  const files = new Map();
-  for (const id of Array.isArray(pack?.components) ? pack.components : []) {
-    const component = (catalog?.components || []).find((item) => item.id === id);
-    for (const file of component?.files || []) files.set(file.path, Number(file.size) || 0);
+  const ids = modelCatalog.packComponentIds(catalog, pack);
+  return modelCatalog.uniqueBytes(modelCatalog.componentFiles(catalog, ids));
+}
+
+// What downloading a pack would still fetch: its own files and the shared
+// components it requires, without what's already installed (or installed
+// elsewhere with the same bytes, which is linked or copied instead).
+function packDownloadPlan(pack, catalog, scannedComponents) {
+  const readyPaths = new Set();
+  const readyShas = new Set();
+  const pins = new Map((catalog.components || []).flatMap((component) => (component.files || []).map((file) => [file.path, file])));
+  for (const component of scannedComponents) {
+    for (const file of component.files || []) {
+      if (file.status !== "ready") continue;
+      readyPaths.add(file.path);
+      const sha = pins.get(file.path)?.sha256;
+      if (sha) readyShas.add(sha);
+    }
   }
-  return [...files.values()].reduce((sum, size) => sum + size, 0);
+  const plan = modelCatalog.downloadPlan(catalog, pack.components, {
+    has: (file) => readyPaths.has(file.path) || readyShas.has(file.sha256),
+  });
+  return {
+    componentIds: plan.componentIds,
+    missingOwnBytes: plan.ownBytes,
+    missingSharedBytes: plan.sharedBytes,
+    missingBytes: plan.totalBytes,
+  };
+}
+
+function insideFolder(filePath, folder) {
+  if (!filePath || !String(folder || "").trim()) return false;
+  const relative = path.relative(path.resolve(folder), path.resolve(filePath));
+  return Boolean(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+// Whether a pack can be downloaded: every component it needs is in a repo
+// with a pinned revision (the old repo has its default), unless downloads are
+// forced to another source (a local test server).
+function packDownloadable(componentIds, catalog, settings = {}) {
+  if (String(process.env.AUTOCHART_ASSETS_BASE_URL || settings.assetBaseUrl || "").trim()) return true;
+  const byId = modelCatalog.componentsById(catalog);
+  return componentIds.every((id) => {
+    const repo = modelCatalog.componentRepo(byId.get(id));
+    return repo === modelCatalog.LEGACY_REPO || Boolean(modelCatalog.repoBaseUrl(catalog, repo));
+  });
+}
+
+// The models folder with its links followed, or "" when it isn't configured or
+// there yet. Model folders are compared with it real to real, so a link above
+// them (macOS's /var, a linked drive) doesn't read as a linked model.
+async function resolvedModelsFolder(modelsFolder) {
+  if (!String(modelsFolder || "").trim()) return "";
+  try {
+    return await fs.realpath(path.resolve(modelsFolder));
+  } catch {
+    return "";
+  }
+}
+
+// Where a model folder in that folder stands: on disk as a real directory, a
+// link (a development checkout's model folders are, and files somewhere else
+// entirely), or not there at all.
+async function modelFolderState(root, folder) {
+  if (!root) return "missing";
+  const folderPath = path.join(root, folder);
+  let stat;
+  try {
+    stat = await fs.lstat(folderPath);
+  } catch (error) {
+    if (error.code === "ENOENT") return "missing";
+    throw error;
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) return "linked";
+  let real;
+  try {
+    real = await fs.realpath(folderPath);
+  } catch {
+    return "missing";
+  }
+  return insideFolder(real, root) ? "real" : "linked";
+}
+
+// A model folder that is there, whatever it links to: removal counts one as
+// installed, so the bytes of what it needs don't count as freed.
+async function folderPresent(root, folder) {
+  if (!root) return false;
+  try {
+    return (await fs.stat(path.join(root, folder))).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// Whether a pack's models can be removed from Settings, the reason when they
+// can't, and the bytes that removal gives back: what no model that stays has
+// too (the same bytes linked or copied into another model's folder stay).
+async function packRemovalInfo(pack, { catalog, root, presentIds, byId }) {
+  const own = (Array.isArray(pack.components) ? pack.components : []).map((id) => byId.get(id)).filter(Boolean);
+  const present = new Set(presentIds);
+  const foldersOf = (component) => (modelCatalog.componentHasOwnFolder(component) ? [component.id] : modelCatalog.componentFolders(component));
+  const folders = [...new Set(own.flatMap(foldersOf))];
+  const states = [];
+  for (const folder of folders) states.push(await modelFolderState(root, folder));
+  const removable = states.includes("real") && !states.includes("linked");
+  // Downloaded, but not as real folders in the models folder Autochart removes
+  // from: a development checkout's model folders (links), or another folder.
+  const installed = own.some((component) => present.has(component.id));
+  const { removed, keep } = modelCatalog.componentsToRemove(catalog, own.map((component) => component.id), presentIds, { byId });
+  return {
+    removable,
+    removeBlocked: installed && !removable ? "linked" : "",
+    // Only what's here gives bytes back.
+    freeBytes: modelCatalog.freedBytes(catalog, removed.filter((id) => present.has(id)), keep),
+  };
 }
 
 function worstStatus(statuses) {
@@ -314,6 +573,17 @@ function worstStatus(statuses) {
   }
   if (statuses.every((status) => status === "ready")) return "ready";
   return "partial";
+}
+
+// The status of a model with the components it requires: worstStatus over
+// all of them, except that a model whose own files aren't here at all is
+// "missing" (a download, with its own size), even when the shared pieces it
+// requires are installed for another model. Partial and repair are for a
+// model's own files being partly there, or a damaged file.
+function closureStatus(ownStatuses, statuses) {
+  const status = statuses.length ? worstStatus(statuses) : "ready";
+  if (status === "partial" && ownStatuses.length && ownStatuses.every((item) => item === "missing")) return "missing";
+  return status;
 }
 
 function deriveCombinedStatus({
@@ -333,13 +603,6 @@ function statusMessage(status, label) {
   if (status === "corrupt") return `${label} needs repair.`;
   if (status === "unsupported") return `${label} is not supported on this platform.`;
   return `${label} is partially installed.`;
-}
-
-async function firstExistingPath(candidates) {
-  for (const candidate of candidates) {
-    if (await fileExists(candidate)) return candidate;
-  }
-  return "";
 }
 
 async function scanComponent(
@@ -453,139 +716,123 @@ function generatorWithResolvedModels(generator, settings = {}) {
   return { ...generator, models: { ...models, onnxFolder: resolvedOnnxFolder(generator, settings) } };
 }
 
-// ONNX graph folders need per-graph inspection; inspectFile would mark the directory "ready".
-async function inferOnnxGeneratorFiles(generator, roots, manifest, settings = {}) {
-  const folderRel = resolvedOnnxFolder(generator, settings);
-  if (!folderRel) return null;
-
-  const engineRoot = engineRootFromManifest(manifest);
-  const folderCandidates = [];
-  if (path.isAbsolute(folderRel)) {
-    for (const candidate of runtimeSelection.executablePathCandidates(folderRel)) {
-      uniquePush(folderCandidates, candidate);
+// Every file a model folder's manifest makes the engine read, relative to
+// the folder: graphs and their device builds, stage files (tables, embeddings)
+// and tokenizer files.
+function manifestReferencedFiles(manifest) {
+  const files = new Map();
+  const add = (file, why) => {
+    const name = String(file || "").trim();
+    if (name && !files.has(name)) files.set(name, why);
+  };
+  for (const [key, graph] of Object.entries(plainObject(manifest?.graphs))) {
+    add(graph?.file, `ONNX graph ${graph?.file} (${key})`);
+    for (const file of Object.values(plainObject(graph?.deviceFiles))) add(file, `ONNX graph ${file} (${key})`);
+  }
+  const walk = (value, key = "") => {
+    if (Array.isArray(value)) return value.forEach((item) => walk(item, key));
+    if (!value || typeof value !== "object") return;
+    for (const [name, item] of Object.entries(value)) {
+      if (name === "file" && typeof item === "string") add(item, `Model file ${item}`);
+      else if ((key === "tokenizer" || name === "tokenizer") && typeof item === "string") add(item, `Tokenizer file ${item}`);
+      else walk(item, name === "tokenizer" ? "tokenizer" : name);
     }
+  };
+  walk(manifest?.stages);
+  return files;
+}
+
+// Where an ONNX model folder (a part's or a component's) is: the models
+// folders first, then engine/models-onnx in a development checkout.
+async function findOnnxFolder(folderRel, roots, manifest) {
+  const candidates = [];
+  if (path.isAbsolute(folderRel)) {
+    for (const candidate of runtimeSelection.executablePathCandidates(folderRel)) uniquePush(candidates, candidate);
   } else {
     const normalized = folderRel.replace(/\\/g, "/");
-    // Installed layout: <modelsFolder>/<folderRel>.
-    for (const root of roots) {
-      uniquePush(folderCandidates, path.join(root, normalized));
-    }
-    // Dev-checkout fallback: the engine ships symlinks under
-    // engineRoot/models-onnx/<folderRel> for local development. This is the
-    // only place that path is consulted; a packaged build finds the files via
-    // the modelsFolder candidate above.
-    uniquePush(folderCandidates, path.join(engineRoot, "models-onnx", normalized));
+    for (const root of roots) uniquePush(candidates, path.join(root, normalized));
+    uniquePush(candidates, path.join(engineRootFromManifest(manifest), "models-onnx", normalized));
   }
-
-  let folder = "";
-  let folderStat = null;
-  for (const candidate of folderCandidates) {
+  for (const candidate of candidates) {
     try {
-      const stat = await fs.stat(candidate);
-      if (stat.isDirectory()) {
-        folder = candidate;
-        folderStat = stat;
-        break;
-      }
+      if ((await fs.stat(candidate)).isDirectory()) return candidate;
     } catch {
       // try next candidate
     }
   }
+  return "";
+}
 
-  const inferredFrom = (file, statusOverride = null) => ({
-    path: file.path,
-    resolvedPath: file.resolvedPath || "",
-    status: statusOverride || file.status,
-    size: file.size || 0,
-    message:
-      statusOverride === "ready"
-        ? `${file.path} is present.`
-        : statusOverride === "missing"
-          ? `${file.path} is missing.`
-          : file.message || "",
-  });
+// ONNX model folders need per-file inspection; inspectFile would mark the
+// directory "ready". A part's folder and every component folder its manifest
+// requires are checked: a folder the catalog pins is checked against its
+// pinned file list (which names external .data files too), any other against
+// the files its manifest references.
+async function inferOnnxGeneratorFiles(generator, roots, manifest, catalog = {}, settings = {}) {
+  const folderRel = resolvedOnnxFolder(generator, settings);
+  if (!folderRel) return null;
+  const pinned = catalogComponentsById(catalog);
+  const present = (file, resolvedPath) => ({ path: file, resolvedPath, status: "ready", size: 0, message: `${file} is present.` });
+  const missing = (file, resolvedPath, message) => ({ path: file, resolvedPath, status: "missing", size: 0, message });
 
-  if (!folder) {
-    return [
-      {
-        path: folderRel,
-        resolvedPath: "",
-        status: "missing",
-        size: 0,
-        message: `ONNX model folder ${folderRel} is not installed.`,
-      },
-    ];
+  const files = [];
+  const inspectFolder = async (id, label) => {
+    const folder = await findOnnxFolder(id, roots, manifest);
+    if (!folder) {
+      files.push(missing(id, "", label === "part" ? `ONNX model folder ${id} is not installed.` : `Model files ${id} aren't installed.`));
+      return null;
+    }
+    files.push(present(id, folder));
+    const manifestPath = path.join(folder, "manifest.json");
+    let folderManifest;
+    try {
+      folderManifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+      files.push(present(`${id}/manifest.json`, manifestPath));
+    } catch {
+      files.push(missing(`${id}/manifest.json`, manifestPath, `ONNX model manifest is missing under ${id}.`));
+      return null;
+    }
+    const component = pinned.get(path.basename(id));
+    const prefix = `${component?.id}/`;
+    const pinnedFiles = component && component.repo && component.repo !== modelCatalog.LEGACY_REPO
+      ? (component.files || []).filter((file) => file.source === "remote" && file.path.startsWith(prefix))
+        .map((file) => [file.path.slice(prefix.length), `Model file ${file.path.slice(prefix.length)}`])
+      : null;
+    for (const [file, why] of pinnedFiles || manifestReferencedFiles(folderManifest)) {
+      if (file === "manifest.json") continue;
+      const filePath = path.join(folder, file);
+      files.push(await fileExists(filePath) ? present(`${id}/${file}`, filePath) : missing(`${id}/${file}`, filePath, `${why} is missing.`));
+    }
+    return folderManifest;
+  };
+
+  const partManifest = await inspectFolder(folderRel, "part");
+  if (!partManifest) return files;
+  for (const id of Array.isArray(partManifest.components) ? partManifest.components : []) {
+    await inspectFolder(String(id || "").trim(), "component");
   }
-
-  const files = [
-    inferredFrom({ path: folderRel, resolvedPath: folder, status: "ready", size: 0 }, "ready"),
-  ];
-
-  // The folder manifest names every required graph; if it's missing we can't
-  // know which graphs to verify, so report the folder itself partial.
-  const folderManifestPath = path.join(folder, "manifest.json");
-  let folderManifest = null;
-  try {
-    folderManifest = JSON.parse(await fs.readFile(folderManifestPath, "utf8"));
-    files.push(inferredFrom({ path: `${folderRel}/manifest.json`, resolvedPath: folderManifestPath, status: "ready", size: 0 }, "ready"));
-  } catch {
-    files.push({
-      path: `${folderRel}/manifest.json`,
-      resolvedPath: folderManifestPath,
-      status: "missing",
-      size: 0,
-      message: `ONNX model manifest is missing under ${folderRel}.`,
-    });
-    return files;
-  }
-
-  const graphs = plainObject(folderManifest.graphs);
-  for (const [key, graph] of Object.entries(graphs)) {
-    const file = String(graph?.file || "").trim();
-    if (!file) continue;
-    const filePath = path.join(folder, file);
-    const exists = await fileExists(filePath);
-    files.push(
-      exists
-        ? inferredFrom({ path: `${folderRel}/${file}`, resolvedPath: filePath, status: "ready", size: 0 }, "ready")
-        : {
-            path: `${folderRel}/${file}`,
-            resolvedPath: filePath,
-            status: "missing",
-            size: 0,
-            message: `ONNX graph ${file} (${key}) is missing.`,
-          }
-    );
-  }
-
-  // prefix_tables.npz is required by the transcriber's CFG path when present.
-  const prefixConditioning = plainObject(folderManifest.stages?.transcriber?.prefixConditioning);
-  const prefixFile = String(prefixConditioning.file || "").trim();
-  if (prefixFile) {
-    const prefixPath = path.join(folder, prefixFile);
-    const exists = await fileExists(prefixPath);
-    files.push(
-      exists
-        ? inferredFrom({ path: `${folderRel}/${prefixFile}`, resolvedPath: prefixPath, status: "ready", size: 0 }, "ready")
-        : {
-            path: `${folderRel}/${prefixFile}`,
-            resolvedPath: prefixPath,
-            status: "missing",
-            size: 0,
-            message: `Prefix tables ${prefixFile} are missing.`,
-          }
-    );
-  }
-
   return files;
 }
 
-function summarizeGeneratorStatus(requirements, inferredFiles) {
+// ownIds: the components that are the model itself (not the shared ones it
+// requires). ownFolder: its ONNX folder, whose inferred files are its own too.
+function summarizeGeneratorStatus(requirements, inferredFiles, { ownIds = [], ownFolder = "" } = {}) {
   const statuses = [
     ...requirements.map((component) => component.status),
     ...inferredFiles.map((file) => file.status),
   ];
-  const status = statuses.length ? worstStatus(statuses) : "ready";
+  const own = new Set(ownIds);
+  const folderKey = normalizePathKey(ownFolder);
+  const ownStatuses = [
+    ...requirements.filter((component) => own.has(component.id)).map((component) => component.status),
+    ...(folderKey
+      ? inferredFiles.filter((file) => {
+        const key = normalizePathKey(file.path);
+        return key === folderKey || key.startsWith(`${folderKey}/`);
+      }).map((file) => file.status)
+      : []),
+  ];
+  const status = closureStatus(ownStatuses, statuses);
   const failedComponent = requirements.find((component) => component.status !== "ready");
   const failedFile = inferredFiles.find((file) => file.status !== "ready");
   let message = "Generator is ready.";
@@ -622,13 +869,16 @@ async function buildGeneratorReadiness({ manifest, catalog, componentsById, root
     ) {
       requirementIds = requirementIdsForGenerator(generatorRequirements, defaultRequirementId, settings);
     }
+    const ownIds = requirementIds;
+    requirementIds = withRequiredComponents(catalog, requirementIds);
     const requirements = requirementIds
       .map((id) => componentsById[id])
       .filter(Boolean);
     const coveredKeys = new Set(requirements.flatMap(componentFileKeys));
     const onnxModels = plainObject(generator.models);
-    const inferredFiles = onnxModels.onnxFolder
-      ? await inferOnnxGeneratorFiles(generator, roots, manifest, settings)
+    const folderRel = resolvedOnnxFolder(generator, settings);
+    const inferredFiles = folderRel
+      ? await inferOnnxGeneratorFiles(generator, roots, manifest, catalog, settings)
       : await inferGeneratorModelFiles(generator, coveredKeys, roots, installedCatalogs);
     readiness[generator.id] = {
       generatorId: generator.id,
@@ -642,10 +892,10 @@ async function buildGeneratorReadiness({ manifest, catalog, componentsById, root
         message: component.message,
       })),
       inferredFiles,
-      ...summarizeGeneratorStatus(requirements, inferredFiles),
+      ...summarizeGeneratorStatus(requirements, inferredFiles, { ownIds, ownFolder: folderRel }),
     };
     if (onnxModels.folderSetting && !readiness[generator.id].ready) {
-      readiness[generator.id].message = `${generator.label}'s model files aren't all in ${resolvedOnnxFolder(generator, settings)}. Choose its folder in Settings.`;
+      readiness[generator.id].message = `${generator.label}'s model files aren't all in ${folderRel}. Choose its folder in Settings.`;
     }
   }
   return readiness;
@@ -670,7 +920,7 @@ function timingDetectorFromGeneration(generation = {}) {
 }
 
 function requirementIdsForGeneration(catalog = {}, generatorId, generation = {}, settings = {}) {
-  const base = requirementIdsForGenerator(plainObject(catalog.generatorRequirements), generatorId, settings);
+  const base = generatorRequirementIds(catalog, generatorId, settings);
   const timingDetector = timingDetectorFromGeneration(generation);
   if (!timingDetector) return base;
 
@@ -683,13 +933,13 @@ function requirementIdsForGeneration(catalog = {}, generatorId, generation = {},
   for (const id of Array.isArray(timingOption.componentIds) ? timingOption.componentIds : []) {
     if (!next.includes(id)) next.push(id);
   }
-  return next;
+  return withRequiredComponents(catalog, next);
 }
 
 function requirementIdsForCommand(catalog = {}, generatorId, { command = "generate", generation = {}, settings = {} } = {}) {
   const ids = command === "generate"
     ? requirementIdsForGeneration(catalog, generatorId, generation, settings)
-    : requirementIdsForGenerator(plainObject(catalog.generatorRequirements), generatorId, settings);
+    : generatorRequirementIds(catalog, generatorId, settings);
   if (command !== "prepare-demucs") return ids;
 
   const componentsById = catalogComponentsById(catalog);
@@ -699,7 +949,7 @@ function requirementIdsForCommand(catalog = {}, generatorId, { command = "genera
   });
 }
 
-function readinessForRequirements(scan = {}, catalog = {}, generatorId, requirementIds) {
+function readinessForRequirements(scan = {}, catalog = {}, generatorId, requirementIds, settings = {}) {
   const scannedComponents = new Map((Array.isArray(scan.components) ? scan.components : []).map((component) => [component.id, component]));
   const catalogComponents = catalogComponentsById(catalog);
   const requirements = (Array.isArray(requirementIds) ? requirementIds : [])
@@ -722,7 +972,9 @@ function readinessForRequirements(scan = {}, catalog = {}, generatorId, requirem
       message: component.message,
     })),
     inferredFiles,
-    ...summarizeGeneratorStatus(requirements, inferredFiles),
+    ...summarizeGeneratorStatus(requirements, inferredFiles, {
+      ownIds: requirementIdsForGenerator(plainObject(catalog.generatorRequirements), generatorId, settings),
+    }),
   };
 }
 
@@ -732,7 +984,8 @@ function readinessForCommand(scan = {}, catalog = {}, generatorId, options = {})
     scan,
     catalog,
     generatorId,
-    requirementIdsForCommand(catalog, generatorId, { ...options, settings })
+    requirementIdsForCommand(catalog, generatorId, { ...options, settings }),
+    settings
   );
 }
 
@@ -790,7 +1043,15 @@ function assertSetupReadyForCompletion(scan) {
   return scan;
 }
 
-async function scanModelSetup({
+async function scanModelSetup(options = {}) {
+  try {
+    return await scanModelSetupOnce(options);
+  } finally {
+    await flushDigestCache();
+  }
+}
+
+async function scanModelSetupOnce({
   settings = {},
   manifest = null,
   catalog = null,
@@ -847,7 +1108,7 @@ async function scanModelSetup({
   const installedCatalogs = await loadInstalledCatalogs(roots);
   const components = [];
   const catalogComponents = (Array.isArray(loadedCatalog.components) ? loadedCatalog.components : [])
-    .filter(supportsCurrentPlatformOnly);
+    .filter((component) => runtimeSelection.supportsPlatform(component, CURRENT_PLATFORM));
   for (const component of catalogComponents) {
     components.push(await scanComponent(
       component,
@@ -858,16 +1119,55 @@ async function scanModelSetup({
     ));
   }
   const componentsById = Object.fromEntries(components.map((component) => [component.id, component]));
-  const packs = (Array.isArray(loadedCatalog.packs) ? loadedCatalog.packs : [])
-    .filter(packSupportsCurrentPlatform)
-    .map((pack) => {
+  const catalogById = modelCatalog.componentsById(loadedCatalog);
+  const listedPacks = (Array.isArray(loadedCatalog.packs) ? loadedCatalog.packs : [])
+    .filter((pack) => runtimeSelection.supportsPlatformAndArchitecture(pack, CURRENT_PLATFORM, process.arch));
+  // What Settings can offer to remove for each pack: whether its model folders
+  // are real folders in the models folder, and what removing it gives back.
+  const removalRoot = await resolvedModelsFolder(settings.modelsFolder);
+  // What's here: a component with any of its own files, and a model folder that
+  // is there even without them, a linked one too, as removal counts them.
+  const presentIds = [];
+  for (const component of components) {
+    if (component.status !== "missing" && component.status !== "unsupported") {
+      presentIds.push(component.id);
+      continue;
+    }
+    if (component.status === "missing" && modelCatalog.componentHasOwnFolder(component) && await folderPresent(removalRoot, component.id)) {
+      presentIds.push(component.id);
+    }
+  }
+  const removalByPack = new Map();
+  for (const pack of listedPacks) {
+    removalByPack.set(pack.id, await packRemovalInfo(pack, {
+      catalog: loadedCatalog,
+      root: removalRoot,
+      presentIds,
+      byId: catalogById,
+    }));
+  }
+  const packs = listedPacks.map((pack) => {
     const packComponents = (Array.isArray(pack.components) ? pack.components : [])
       .map((id) => componentsById[id])
       .filter(Boolean);
-    const status = packComponents.length ? worstStatus(packComponents.map((component) => component.status)) : "missing";
+    // Ready only with the components it requires.
+    const plan = packDownloadPlan(pack, loadedCatalog, components);
+    const neededComponents = plan.componentIds.map((id) => componentsById[id]).filter(Boolean);
+    const status = packComponents.length
+      ? closureStatus(packComponents.map((component) => component.status), neededComponents.map((component) => component.status))
+      : "missing";
+    const removal = removalByPack.get(pack.id) || { removable: false, removeBlocked: "", freeBytes: 0 };
     return {
       ...pack,
+      ...plan,
       installBytes: packInstallBytes(pack, loadedCatalog),
+      downloadable: packDownloadable(plan.componentIds, loadedCatalog, settings),
+      // Every downloaded model can be removed from Settings, the old repo's
+      // ones too (what another model uses stays). A model whose folder a
+      // development checkout provides stays as it is: removeBlocked says why.
+      removable: removal.removable,
+      removeBlocked: removal.removeBlocked,
+      freeBytes: removal.freeBytes,
       status,
       ready: status === "ready",
       components: packComponents.map((component) => ({
@@ -889,7 +1189,7 @@ async function scanModelSetup({
   const readyGeneratorIds = Object.values(generatorReadiness)
     .filter((setup) => setup.ready)
     .map((setup) => setup.generatorId);
-  const standardPack = selectStandardPack(packs, loadedCatalog, settings);
+  const standardPack = runtimeSelection.selectPack(packs, loadedCatalog, settings, { platform: CURRENT_PLATFORM });
 
   const generationReady = readyGeneratorIds.length > 0;
   return {
@@ -925,6 +1225,7 @@ module.exports = {
   assertSetupReadyForCompletion,
   clearDigestCache,
   decorateManifest,
+  setDigestCacheFile,
   deriveCombinedStatus,
   generatorFailureMessage,
   generatorWithResolvedModels,

@@ -10,11 +10,77 @@ export function onnxFolderName(job) {
   return folder || DEFAULT_ONNX_FOLDER;
 }
 
+// ----- components -----
+// A model folder can name shared components (versioned folders such as
+// "melsplit-1"), each with its own manifest.json holding its graphs and
+// stage settings: "components" it can't run without, "optionalComponents" it
+// uses when present (another beat finder). The host loads the part's manifest
+// and those of the components it has, and mergeComponentManifests gives the
+// stages the manifest they read, as if every graph sat in one folder.
+
+export function manifestComponents(manifest) {
+  const list = (value) => (Array.isArray(value) ? value.map((id) => String(id || "").trim()).filter(Boolean) : []);
+  const required = [...new Set(list(manifest?.components))];
+  const optional = [...new Set(list(manifest?.optionalComponents))].filter((id) => !required.includes(id));
+  return { required, optional };
+}
+
+const isPlainObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+// part: the part's own manifest. components: [{ id, manifest }] in the order
+// they apply (the part's own graphs and stage settings apply last). Each
+// component graph is tagged with its component (graph.component), so hosts
+// load it from that component's folder; a stage's settings are merged key by
+// key (stages.beat gets the Beat This settings from one component and the
+// masked-diffusion ones from another). loadedComponents lists what was merged.
+export function mergeComponentManifests(part, components = []) {
+  const graphs = {};
+  const stages = {};
+  const mergeStages = (from) => {
+    for (const [name, stage] of Object.entries(isPlainObject(from) ? from : {})) {
+      stages[name] = isPlainObject(stage) && isPlainObject(stages[name]) ? { ...stages[name], ...stage } : stage;
+    }
+  };
+  for (const { id, manifest } of components) {
+    for (const [key, graph] of Object.entries(isPlainObject(manifest?.graphs) ? manifest.graphs : {})) {
+      if (isPlainObject(graph)) graphs[key] = { ...graph, component: id };
+    }
+    mergeStages(manifest?.stages);
+  }
+  for (const [key, graph] of Object.entries(isPlainObject(part?.graphs) ? part.graphs : {})) graphs[key] = graph;
+  mergeStages(part?.stages);
+  return { ...part, graphs, stages, loadedComponents: components.map(({ id }) => id) };
+}
+
+// Whether a merged manifest has a component (see mergeComponentManifests).
+export function hasComponent(manifest, id) {
+  return Array.isArray(manifest?.loadedComponents) && manifest.loadedComponents.includes(id);
+}
+
+// The shared components engine/manifest.json names for every model to use:
+// { mdBeat, beatThis } (component ids).
+export function sharedComponentIds(engineManifest) {
+  const shared = isPlainObject(engineManifest?.sharedComponents) ? engineManifest.sharedComponents : {};
+  return { mdBeat: String(shared.mdBeat || ""), beatThis: String(shared.beatThis || "") };
+}
+
 export function graphEntry(manifest, role) {
   const graphs = manifest?.graphs || {};
   const entry = Object.values(graphs).find((g) => g.role === role);
   if (!entry) throw new Error(`ONNX graph role not found in manifest: ${role}`);
   return entry;
+}
+
+// A graph can ship a file per device (deviceFiles { cpu, webgpu }): int8
+// weights run fastest on the CPU and on WebGPU in different forms. Other
+// devices, and graphs without one, load `file`.
+export function graphFile(entry, device = null) {
+  const own = device && entry.deviceFiles && entry.deviceFiles[device];
+  return own || entry.file;
+}
+
+export function graphDevices(entry) {
+  return entry.deviceFiles ? Object.keys(entry.deviceFiles) : [];
 }
 
 export const DEMUCS_SOURCES = ["drums", "bass", "other", "vocals"];

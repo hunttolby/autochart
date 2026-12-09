@@ -313,6 +313,22 @@ Re-running Beat This on the same audio and settings gives the same map, so
 the levers that change a beat map are the timing detector, smoothing, and
 lead-in silence (which changes the analysis audio).
 
+## Song sections
+
+Guitar takes keep their own sections, and the final chart ships the Expert
+slot's take's (else the hardest filled slot's). A song with no guitar take
+in its final chart gets its sections from a drums, bass or vocals run instead:
+when the song has none yet and no imported chart names any, Electron sets
+`job.songSections: true`, and the engine runs an installed guitar model's
+section model alone (that model's mel features from the run's mel tables and
+beats, its audio encoder, then the section model at Expert). The result
+reports `songSections: { list: [{ timeSec, name }], from, timingKey }`, times
+in seconds of the song's audio without the lead-in, and the app keeps it as
+`record.sections`. The pass needs a guitar model with a section model that
+reads the same mel tables; without one, or on any error, it is skipped and the
+take still saves. Its sections are cached in `sections.json` beside the
+beats, by section model. Guitar runs never read `record.sections`.
+
 ## Job and result contract
 
 Electron writes jobs under `<settings.cacheFolder>/jobs/<jobId>/job.json`.
@@ -383,11 +399,13 @@ application-inspected before staged extraction and promotion. Missing or
 corrupt models or license files block Generate and direct the user back to
 Setup.
 
-Hardware mode controls the ONNX execution provider: Automatic, CUDA, WebGPU,
-or CPU. CUDA and WebGPU are opportunistic. If ONNX Runtime cannot initialize a
-selected accelerated provider—for example because cuDNN is unavailable—the
-session loader latches the job to CPU instead of failing generation. Automatic
-requests WebGPU and falls back to CPU when the provider cannot initialize.
+Hardware mode controls the ONNX execution provider: Automatic, WebGPU, or
+CPU. WebGPU is opportunistic. If ONNX Runtime cannot initialize a selected
+accelerated provider, the session loader latches the job to CPU instead of
+failing generation. Automatic requests WebGPU and falls back to CPU when the
+provider cannot initialize. On Linux, Settings also keeps a CUDA mode (Windows and macOS don't show it); it is not a
+release target, needs the user's own CUDA and cuDNN install, and only the Linux
+build carries ONNX Runtime's CUDA provider.
 There is no Core ML mode: on Apple Silicon it ran Demucs on CPU kernels, many
 times slower than WebGPU. A saved Core ML setting becomes WebGPU.
 

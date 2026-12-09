@@ -1,5 +1,89 @@
 # Release notes
 
+## 0.3.0
+
+Autochart 0.3.0 expands from guitar-only charting to full-band chart generation,
+adds a playable highway and redesigned editors across every instrument, and moves
+desktop defaults to **Fretformer 3**.
+
+### Highlights
+
+- **Fretformer 3 (Guitar, Bass, Pro Drums) and Vocals (Beta):** Masked-diffusion
+  models draft the entire song at once and refine weaker bars on Melsplit (`melsplit-1`), a faster mel
+  stem model, and the Diffusion beat finder (`md-beat-1`), with
+  sections, solos, star power, a live drafting board, and **Inpaint**
+  (regenerating picked bars) across guitar, bass, and Pro Drums. Guitar has a
+  **Notes per second** setting under **More settings**. Pro Drums writes 4-lane drums plus cymbals, 2x kick, ghost notes,
+  accents, fills, and roll lanes. Vocals (Large on desktop, Small on desktop and
+  web) hears singing, optionally reads pasted lyrics, writes notes and syllables,
+  and aligns syllables where they are sung; a **Lyrics** tab also builds timed
+  worded takes without a model.
+- **Playable highway and stage audio tools:** Play through charts right on the
+  stage with keyboard or controller input, slow playback from 100% down to 25%
+  pitch-preserved speed (WSOLA), and solo or mute individual stems. Compare mode
+  now shares one WebGL canvas across lanes and drops to half rate automatically
+  when frames slip.
+- **Redesigned editors and workflow:** Separate editors for guitar, bass, drums,
+  and pitched vocals add **Copy**, **Paste** (interactive ghost placement),
+  **Duplicate**, loop markers, song sections across every editor, and
+  highway click-to-place editing, with a scrollable `?` shortcuts/help popover
+  anchored cleanly in the editor header. Closing the app flushes pending edits,
+  and interrupted project saves recover automatically from backup.
+- **Full-band queue & inline part downloads:** Queue any mix of guitar, bass,
+  drums, and vocals across songs in the Library (with Shift-click range
+  selection), queue remaining parts directly from a song page while another run
+  is active, and download missing part packs straight from Generate or Settings.
+- **`.mid` import and sung-vocals `notes.mid` export:** Songs with `notes.mid`
+  import into editable projects keeping every instrument and difficulty, and
+  songs with sung vocals export a matching `notes.mid` for Clone Hero and YARG.
+  Turning on **Mute a part on a miss** in Settings also exports each charted
+  part's own audio (`guitar.ogg`, `bass.ogg`, `drums.ogg`, `vocals.ogg`), and
+  reopening such an export puts the full song back together.
+- **Lyrics lookup & Japanese readings:** Search LRCLIB from the vocals tab (the
+  Library queue also looks lyrics up for the songs it makes vocals for),
+  auto-fit pasted lyrics onto notes, and display/export Japanese lyrics as
+  romaji, kana, or original kanji/kana.
+- **Model licensing & privacy updates:** Fretformer 3 (Guitar, Bass, Drums),
+  Vocals, the Fretformer 3 Melsplit stem model (`melsplit-1`) and the mel features (`mel-80-1`) ship
+  under **Fretformer 3 Model License 1.0** (`LICENSE-MODELS.md`,
+  non-commercial, "Built with Autochart"). The Diffusion beat finder
+  (`md-beat-1`, by Moises AI) is CC BY-NC 4.0, the optional Beat This beat
+  finder is MIT, the vocal aligner (Qwen3-ForcedAligner) is Apache 2.0, the
+  Vocals models are fine-tuned from Qwen3-ASR (Apache 2.0), and the stem
+  model's network code follows Music Source Separation Training (MIT); see
+  `engine/licenses/model-components-attribution.txt`. Both desktop and web send
+  opt-out anonymous aggregate usage counts (`Help improve Autochart`, prompted
+  once on desktop after setup/update), and **Send feedback** sends a message
+  you write to the developer.
+
+### Model downloads
+
+Fretformer 3 Guitar is the default first-run download on desktop and includes the
+shared audio analysis (`melsplit-1`, `mel-80-1`, `md-beat-1`). Because those
+shared components are reused, adding other parts only downloads their own
+weights:
+
+- **Fretformer 3 Guitar (default setup):** `707,805,061` bytes (~708 MB / 675 MiB)
+- **Fretformer 3 Bass:** ~595 MB standalone (~291 MB extra after shared audio)
+- **Fretformer 3 Drums:** ~675 MB standalone (~370 MB extra after shared audio)
+- **Vocals Large (Beta, desktop-only):** ~2.15 GB standalone (~1.85 GB extra,
+  includes `vocal-aligner-1`; too large for browser memory)
+- **Vocals Small (Beta, desktop & web):** ~1.33 GB standalone (~1.03 GB extra,
+  includes `vocal-aligner-1`)
+- **Legacy models kept in Settings:** Fretformer 2 (~952 MB with Inpaint),
+  Fretformer 1 (~693 MB), and Fretformer 2 Lite (~555 MB). Generating with
+  Fretformer 3 Inpaint or legacy models downloads them on demand.
+
+### Supported targets
+
+The targets are unchanged from 0.1.0 (below): Linux x64, Windows x64 and macOS
+Apple Silicon, each on the CPU with WebGPU when it starts, and the CPU when it
+doesn't. See [testing status](testing-status.md) for current 0.3.0 preparation and game
+compatibility status, and [install instructions](install.md) for verification
+and setup steps.
+
+---
+
 ## 0.1.0 public beta preparation
 
 Autochart 0.1.0 is being prepared as a free hobby beta for local chart generation.

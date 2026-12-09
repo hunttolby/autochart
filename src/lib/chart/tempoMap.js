@@ -31,12 +31,15 @@ export function buildTempoMap(sync, resolution) {
   }
 
   function tickToSeconds(tick) {
-    // Find the last segment whose tick is <= the queried tick.
-    let seg = segments[0];
-    for (let i = 1; i < segments.length; i++) {
-      if (segments[i].tick <= tick) seg = segments[i];
-      else break;
+    // Binary search for the last segment whose tick is <= the queried tick.
+    let lo = 0;
+    let hi = segments.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (segments[mid].tick <= tick) lo = mid;
+      else hi = mid - 1;
     }
+    const seg = segments[lo];
     return seg.time + (tick - seg.tick) * seg.secondsPerTick;
   }
 
@@ -44,17 +47,21 @@ export function buildTempoMap(sync, resolution) {
   // Used by the editor for click-to-place and seek-to-tick conversions.
   function secondsToTick(seconds) {
     const t = Number.isFinite(seconds) ? seconds : 0;
-    // Find the last segment whose start time is <= the queried time.
-    let seg = segments[0];
-    for (let i = 1; i < segments.length; i++) {
-      if (segments[i].time <= t) seg = segments[i];
-      else break;
+    // Binary search for the last segment whose start time is <= the queried time.
+    let lo = 0;
+    let hi = segments.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (segments[mid].time <= t) lo = mid;
+      else hi = mid - 1;
     }
+    const seg = segments[lo];
     if (!seg.secondsPerTick) return seg.tick;
     return seg.tick + (t - seg.time) / seg.secondsPerTick;
   }
 
-  return { segments, tickToSeconds, secondsToTick };
+  const timeSignatures = sync.timeSignatures || [];
+  return { segments, timeSignatures, tickToSeconds, secondsToTick };
 }
 
 // Annotates every note (and its sustain tail) with absolute seconds.
@@ -72,20 +79,113 @@ export function resolveNoteTimes(notes, tempoMap) {
 
 // Convenience: parse + resolve in one step for a given difficulty.
 // Returns notes with absolute `time`/`endTime` plus the tempo map and song meta.
+// A chart with no guitar part at all (its drums or bass brought the song in)
+// plays as an empty guitar track, so the stage keeps the song's tempo map and
+// sections and Generate can make a guitar chart for it.
 export function buildPlayableTrack(chart, difficulty = "expert") {
   const tempoMap = buildTempoMap(chart.sync, chart.song.resolution);
-  const track = chart.tracks[difficulty];
+  const track = Object.keys(chart.tracks).length
+    ? chart.tracks[difficulty] || null
+    : { notes: [], starPower: [], solos: [] };
   if (!track) {
     const available = Object.keys(chart.tracks);
     throw new Error(
       `Difficulty "${difficulty}" not in chart (have: ${available.join(", ") || "none"})`
     );
   }
+  return { ...playIdentity(chart, "guitar", difficulty), ...fretTrack(chart, track, tempoMap) };
+}
+
+// The same for a bass difficulty: five frets like guitar, drawn on the guitar highway.
+export function buildPlayableBassTrack(chart, difficulty = "expert") {
+  const tempoMap = buildTempoMap(chart.sync, chart.song.resolution);
+  const track = chart.bassTracks?.[difficulty];
+  if (!track) {
+    const available = Object.keys(chart.bassTracks || {});
+    throw new Error(`No ${difficulty} bass in chart (have: ${available.join(", ") || "none"})`);
+  }
+  return { instrument: "bass", ...playIdentity(chart, "bass", difficulty), ...fretTrack(chart, track, tempoMap) };
+}
+
+// A part's playable track: "guitar", "bass" or "drums".
+export function buildPlayablePartTrack(chart, part = "guitar", difficulty = "expert") {
+  if (part === "drums") return buildPlayableDrumTrack(chart, difficulty);
+  if (part === "bass") return buildPlayableBassTrack(chart, difficulty);
+  return buildPlayableTrack(chart, difficulty);
+}
+
+// What play mode needs to judge this track: the chart's own text, the part and the difficulty.
+function playIdentity(chart, part, difficulty) {
+  return { chartText: chart.sourceText || "", part, difficulty };
+}
+
+function fretTrack(chart, track, tempoMap) {
   return {
     song: chart.song,
     tempoMap,
     notes: resolveNoteTimes(track.notes, tempoMap),
     starPower: track.starPower,
+    events: chart.events,
+    solos: (track.solos || []).map((solo) => ({
+      ...solo,
+      start: tempoMap.tickToSeconds(solo.startTick),
+      end: tempoMap.tickToSeconds(solo.endTick),
+    })),
+  };
+}
+
+// The lanes a roll or a swell runs over: its outer lanes, the outermost pads
+// hit from its first tick to its last (a lane phrase holds its end tick).
+// null when it holds no hit, so there is nothing to show it under.
+function rollLanes(notes, roll) {
+  const end = roll.tick + roll.length;
+  let lo = 0;
+  let hi = notes.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (notes[mid].tick < roll.tick) lo = mid + 1;
+    else hi = mid;
+  }
+  let from = Infinity;
+  let to = -Infinity;
+  for (let i = lo; i < notes.length && notes[i].tick <= end; i++) {
+    for (const lane of notes[i].frets) {
+      if (lane < from) from = lane;
+      if (lane > to) to = lane;
+    }
+  }
+  return to < 0 ? null : [from, to];
+}
+
+// The same for a drum difficulty: notes carry pads (`frets`, lanes 0-3 red to
+// green), `cymbals`, `kick` and `dynamics` (a lane's "ghost" or "accent"),
+// and the track says it's drums so the highway draws four lanes and a kick
+// bar. `fills` and `rolls` are in seconds; a roll or swell also names the
+// lanes it runs over.
+export function buildPlayableDrumTrack(chart, difficulty = "expert") {
+  const tempoMap = buildTempoMap(chart.sync, chart.song.resolution);
+  const track = chart.drumTracks?.[difficulty];
+  if (!track) {
+    const available = Object.keys(chart.drumTracks || {});
+    throw new Error(`No ${difficulty} drums in chart (have: ${available.join(", ") || "none"})`);
+  }
+  return {
+    instrument: "drums",
+    ...playIdentity(chart, "drums", difficulty),
+    song: chart.song,
+    tempoMap,
+    notes: resolveNoteTimes(track.notes, tempoMap),
+    starPower: track.starPower,
+    fills: (track.fills || []).map((fill) => ({
+      start: tempoMap.tickToSeconds(fill.tick),
+      end: tempoMap.tickToSeconds(fill.tick + fill.length),
+    })),
+    rolls: (track.rolls || []).map((roll) => ({
+      start: tempoMap.tickToSeconds(roll.tick),
+      end: tempoMap.tickToSeconds(roll.tick + roll.length),
+      kind: roll.kind,
+      lanes: rollLanes(track.notes, roll),
+    })),
     events: chart.events,
     solos: (track.solos || []).map((solo) => ({
       ...solo,

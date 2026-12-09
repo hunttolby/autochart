@@ -5,7 +5,8 @@ const fs = require("fs/promises");
 const fsSync = require("fs");
 const crypto = require("crypto");
 const path = require("path");
-const { spawn } = require("child_process");
+const { spawn, spawnSync } = require("child_process");
+const os = require("os");
 const { assertPackageContents } = require("./assert-package-contents.cjs");
 const { assertPublicSourceState } = require("./create-source-release.cjs");
 const { inspectFfmpegSourceArchive } = require("./ffmpeg-source-gate.cjs");
@@ -37,8 +38,8 @@ function usage() {
   return `
 Usage: npm run release:verify -- [options]
 
-Runs every mandatory release gate, once, in fail-fast order. There are no
---skip-* options: a default verification never omits a named gate.
+Runs every mandatory release gate, once, in fail-fast order. A default
+verification never omits a named gate; --skip-yarg-core is the only opt-out.
 
 Options:
   --clean-install          Reinstall assets into new, marker-owned isolated paths.
@@ -53,6 +54,9 @@ Options:
                            Artifacts remain unsigned unless --require-signing is also set.
   --require-signing        Additionally require and verify paid platform signing/notarization.
                            Valid only together with --public-release.
+  --skip-yarg-core         Skip the YARG.Core export, notes.mid, and engine parity gates.
+                           Intended for CI runners without .NET or a pinned YARG.Core
+                           checkout; run those gates locally.
   --help                   Show this help.
 
 AUTOCHART_ASSETS_BASE_URL supplies the model host without placing it in process
@@ -68,6 +72,7 @@ function parseArgs(argv) {
     cleanInstall: false,
     publicRelease: false,
     requireSigning: false,
+    skipYargCore: false,
     modelsFolder: "",
     userData: "",
     cacheFolder: "",
@@ -86,6 +91,7 @@ function parseArgs(argv) {
     if (arg === "--clean-install") args.cleanInstall = true;
     else if (arg === "--public-release") args.publicRelease = true;
     else if (arg === "--require-signing") args.requireSigning = true;
+    else if (arg === "--skip-yarg-core") args.skipYargCore = true;
     else if (arg === "--models-folder") {
       args.modelsFolder = path.resolve(next());
     } else if (arg === "--user-data") {
@@ -158,6 +164,40 @@ function run(label, command, args, options = {}) {
 
 function runNode(label, relativeScript, args = []) {
   return run(label, process.execPath, [path.join(ROOT, relativeScript), ...args]);
+}
+
+// These load exports in real YARG.Core builds, which need .NET: the scanner
+// check its pinned checkout (AUTOCHART_YARG_CORE_PATH, see
+// docs/yarg-compatibility.md), the notes.mid and engine checks the one the
+// engine harness is built against (AUTOCHART_YARG_ENGINE_CORE_PATH, else its
+// default location; scripts/yarg-engine/FORMAT.md). A public release can't go
+// without them; a local run warns and moves on.
+async function runYargCoreGates(options) {
+  if (options.skipYargCore) {
+    console.warn(
+      "[release] --skip-yarg-core: skipping the YARG.Core export, notes.mid, and engine parity " +
+      "checks. Run them locally where .NET and a pinned YARG.Core checkout are available."
+    );
+    return;
+  }
+  const engineCore = process.env.AUTOCHART_YARG_ENGINE_CORE_PATH ||
+    path.join(os.homedir(), ".local", "share", "autochart-tools", "YARG.Core-nightly");
+  const missing = [
+    spawnSync("dotnet", ["--version"], { stdio: "ignore" }).status !== 0 && ".NET (dotnet)",
+    !process.env.AUTOCHART_YARG_CORE_PATH && "AUTOCHART_YARG_CORE_PATH",
+    !fsSync.existsSync(engineCore) && `a YARG.Core checkout at ${engineCore} (or AUTOCHART_YARG_ENGINE_CORE_PATH)`,
+  ].filter(Boolean);
+  if (missing.length) {
+    const message = `No ${missing.join(", ")}: the YARG.Core export, notes.mid and engine checks were not run.`;
+    if (options.publicRelease) throw new Error(message);
+    console.warn(`[release] ${message}`);
+    return;
+  }
+  await runNode("YARG scanner and chart loader", "scripts/test-yarg-export.cjs");
+  const engineEnv = { env: { AUTOCHART_YARG_CORE_PATH: engineCore } };
+  await run("notes.mid export read by YARG.Core", process.execPath, [path.join(ROOT, "scripts/test-midi-export.mjs")], engineEnv);
+  await run("notes.mid import read by YARG.Core", process.execPath, [path.join(ROOT, "scripts/test-midi-import.mjs")], engineEnv);
+  await run("YARG engine parity", process.execPath, [path.join(ROOT, "scripts/test-yarg-engine.cjs")], engineEnv);
 }
 
 function electronHarnessCommand(relativeScript, switches = []) {
@@ -527,11 +567,13 @@ async function main() {
     await runNode("Bundled FFmpeg audio behavior", "scripts/test-ffmpeg-audio.cjs");
     await runNode("Application security harness", "scripts/test-application-security.cjs");
     await runNode("Path-backed media persistence harness", "scripts/test-media-persistence.cjs");
+    await runNode("Interrupted project save recovery", "scripts/test-library-recovery.cjs");
     await runNode("Imported audio/video metadata", "scripts/test-media-metadata.cjs");
     await runNode("Final-container readiness harness", "scripts/test-release-smoke.cjs");
     await runNode("Smoke deletion-boundary harness", "scripts/test-smoke-path-safety.cjs");
     await runNode("Transactional export harness", "scripts/test-transactional-export.cjs");
     await runNode("Clone Hero export compatibility", "scripts/test-clone-hero-export.cjs");
+    await runNode("Reopening an export with stems", "scripts/test-export-stems-reopen.cjs");
     await runNode("Path-based generation IPC harness", "scripts/test-path-generation.cjs");
     await runNode("Engine process exit and event draining", "scripts/test-engine-process-exit.cjs");
     await runNode("v0.1.0 frontend contract harness", "scripts/test-v010-frontend.cjs");
@@ -547,6 +589,21 @@ async function main() {
     await runNode("Public download staging", "scripts/test-public-release-staging.cjs");
     await runNode("Notice path safety", "scripts/test-notice-paths.cjs");
     await runNode("Package allowlist regressions", "scripts/test-package-allowlist.cjs");
+    await runNode("Translations", "scripts/test-i18n.cjs");
+    await runNode("Drums Edit data", "scripts/test-drum-edit.mjs");
+    await runNode("Vocals lyrics and editing", "scripts/test-vocal-lyrics.mjs");
+    await runNode("Live score song map", "scripts/test-live-score.cjs");
+    // Its fixtures need a full FFmpeg with Vorbis, Opus and MP3 encoders. CI
+    // runners don't have one before the bundled build, so CI runs it after.
+    if (spawnSync(process.env.FFMPEG || "ffmpeg", ["-version"]).error) console.log("[release] Browser audio formats skipped: no ffmpeg on PATH");
+    else await runNode("Browser audio formats", "scripts/test-web-audio.cjs");
+    await runNode("Play session", "scripts/test-play-session.mjs");
+    await runNode("Usage counts worker", "cloudflare/usage-counts/test.mjs");
+    await runNode("Usage counts", "scripts/test-usage-counts.mjs");
+    await runNode("Feedback ask", "scripts/test-feedback-ask.mjs");
+    await runNode("Web model store", "scripts/test-web-model-store.mjs");
+    await runNode("Web engine models", "scripts/test-web-engine-models.mjs");
+    await runYargCoreGates(options);
     await run("Production renderer build", NPM, ["run", "build"]);
     const mediaElectron = electronHarnessCommand("scripts/test-media-protocol-electron.cjs", ["--no-sandbox"]);
     await run(

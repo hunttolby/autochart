@@ -9,13 +9,9 @@
 //   - `S` lines are star-power phrases interleaved in the note track
 //   - lines may carry trailing whitespace
 
-// Maps a `.chart` difficulty track name to a friendly difficulty key.
-export const TRACK_BY_DIFFICULTY = {
-  expert: "ExpertSingle",
-  hard: "HardSingle",
-  medium: "MediumSingle",
-  easy: "EasySingle",
-};
+import { BASS_TRACK_BY_DIFFICULTY, DRUM_TRACK_BY_DIFFICULTY, TRACK_BY_DIFFICULTY } from "../../../shared/partTracks.js";
+
+export { BASS_TRACK_BY_DIFFICULTY, DRUM_TRACK_BY_DIFFICULTY, TRACK_BY_DIFFICULTY };
 
 // Special "fret" numbers that are modifier flags rather than playable lanes.
 const FRET_FORCE = 5;
@@ -241,6 +237,104 @@ function parseNoteTrack(body) {
   return { notes, starPower, solos };
 }
 
+// Parses a drum difficulty track (e.g. [ExpertDrums]) as 4-lane pro drums.
+//
+// `N` values: 0 kick, 1 red, 2 yellow, 3 blue, 4 green (5, a 5-lane chart's
+// orange, folds into green), 32 the second kick (Expert+), 66/67/68 mark the
+// yellow/blue/green hit at that tick as a cymbal; unmarked, they're toms.
+// 34-37 accent the red/yellow/blue/green hit at that tick and 40-43 make it
+// a ghost note (where a pad gets both, the last one wins; a kick has
+// neither). Pads come out as lanes 0-3 (red, yellow, blue, green). `S 2` is
+// star power, `S 64` a drum fill, `S 65` a roll and `S 66` a swell (a roll
+// over two lanes). Each note's `dynamics` maps a lane to its "ghost" or
+// "accent"; a lane not in it is a normal hit.
+function parseDrumTrack(body) {
+  const byTick = new Map();
+  const starPower = [];
+  const fills = [];
+  const rolls = [];
+  const soloMarkers = [];
+  const ensure = (tick) => {
+    let entry = byTick.get(tick);
+    if (!entry) {
+      entry = { tick, pads: new Set(), cymbalFlags: new Set(), dynamics: new Map(), kick: false, doubleKick: false };
+      byTick.set(tick, entry);
+    }
+    return entry;
+  };
+  for (const line of body || []) {
+    const kv = parseKeyValue(line);
+    if (!kv) continue;
+    const tick = Number(kv.key);
+    const parts = kv.value.split(/\s+/);
+    const type = parts[0];
+    if (type === "N") {
+      const value = Number(parts[1]);
+      if (value === 0) ensure(tick).kick = true;
+      else if (value === 32) {
+        const entry = ensure(tick);
+        entry.kick = true;
+        entry.doubleKick = true;
+      } else if (value >= 1 && value <= 5) ensure(tick).pads.add(Math.min(value, 4) - 1);
+      else if (value >= 66 && value <= 68) ensure(tick).cymbalFlags.add(value - 65);
+      else if (value >= 34 && value <= 37) ensure(tick).dynamics.set(value - 34, "accent");
+      else if (value >= 40 && value <= 43) ensure(tick).dynamics.set(value - 40, "ghost");
+    } else if (type === "S") {
+      const kind = Number(parts[1]);
+      const length = Number(parts[2]) || 0;
+      if (kind === 2) starPower.push({ tick, kind, length });
+      else if (kind === 64) fills.push({ tick, length });
+      else if (kind === 65 || kind === 66) rolls.push({ tick, length, kind: kind === 65 ? "roll" : "swell" });
+    } else if (type === "E") {
+      const value = parts.slice(1).join(" ").replace(/^"(.*)"$/, "$1").trim().toLowerCase();
+      if (value === "solo") soloMarkers.push({ tick, kind: "start" });
+      else if (value === "soloend" || value === "solo_end") soloMarkers.push({ tick, kind: "end" });
+    }
+  }
+
+  const solos = [];
+  soloMarkers.sort((a, b) => a.tick - b.tick || (a.kind === b.kind ? 0 : a.kind === "end" ? -1 : 1));
+  let openStart = null;
+  for (const marker of soloMarkers) {
+    if (marker.kind === "start") {
+      if (openStart != null) solos.push({ startTick: openStart, endTick: marker.tick });
+      openStart = marker.tick;
+    } else if (openStart != null) {
+      solos.push({ startTick: openStart, endTick: marker.tick });
+      openStart = null;
+    }
+  }
+
+  const notes = [];
+  for (const entry of byTick.values()) {
+    // A cymbal flag with no pad hit at its tick marks nothing.
+    if (!entry.pads.size && !entry.kick) continue;
+    const frets = [...entry.pads].sort((a, b) => a - b);
+    const dynamics = {};
+    for (const lane of frets) {
+      const dynamic = entry.dynamics.get(lane);
+      if (dynamic) dynamics[lane] = dynamic;
+    }
+    notes.push({
+      tick: entry.tick,
+      frets,
+      cymbals: frets.filter((lane) => entry.cymbalFlags.has(lane)),
+      dynamics,
+      kick: entry.kick,
+      doubleKick: entry.doubleKick,
+      open: false,
+      sustain: 0,
+      force: false,
+      tap: false,
+    });
+  }
+  notes.sort((a, b) => a.tick - b.tick);
+  starPower.sort((a, b) => a.tick - b.tick);
+  fills.sort((a, b) => a.tick - b.tick);
+  rolls.sort((a, b) => a.tick - b.tick);
+  return { notes, starPower, fills, rolls, solos };
+}
+
 // Parses a full `.chart` file into structured data. Note ticks are NOT yet
 // converted to seconds — that requires the tempo map (see tempoMap.js).
 export function parseChart(text) {
@@ -257,18 +351,40 @@ export function parseChart(text) {
     }
   }
 
+  // Drums, where the chart has them (difficulties with no notes left out).
+  const drumTracks = {};
+  for (const [diff, sectionName] of Object.entries(DRUM_TRACK_BY_DIFFICULTY)) {
+    if (!sections[sectionName]) continue;
+    const drums = parseDrumTrack(sections[sectionName]);
+    if (drums.notes.length) drumTracks[diff] = drums;
+  }
+
+  // Bass, where the chart has it.
+  const bassTracks = {};
+  for (const [diff, sectionName] of Object.entries(BASS_TRACK_BY_DIFFICULTY)) {
+    if (!sections[sectionName]) continue;
+    const bass = parseNoteTrack(sections[sectionName]);
+    if (bass.notes.length) bassTracks[diff] = bass;
+  }
+
   return {
+    // The text this was parsed from, so a playable track can hand it to play mode.
+    sourceText: text,
     song,
     sync,
     events,
     tracks,
+    drumTracks,
+    bassTracks,
     // Section names that we did not interpret (e.g. GHL tracks), for debugging.
     unknownSections: Object.keys(sections).filter(
       (name) =>
         name !== "Song" &&
         name !== "SyncTrack" &&
         name !== "Events" &&
-        !Object.values(TRACK_BY_DIFFICULTY).includes(name)
+        !Object.values(TRACK_BY_DIFFICULTY).includes(name) &&
+        !Object.values(DRUM_TRACK_BY_DIFFICULTY).includes(name) &&
+        !Object.values(BASS_TRACK_BY_DIFFICULTY).includes(name)
     ),
   };
 }

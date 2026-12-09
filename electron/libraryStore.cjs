@@ -1,18 +1,13 @@
 const fs = require("fs/promises");
-const { COPYFILE_FICLONE } = require("fs").constants;
+const { COPYFILE_EXCL, COPYFILE_FICLONE } = require("fs").constants;
 const path = require("path");
 const crypto = require("crypto");
 const { spawn } = require("child_process");
 const { pathToFileURL } = require("url");
 const { resolveFfmpegPath } = require("./ffmpegPath.cjs");
 const { isStrictChild, safeFolderName, strictFileName } = require("./pathSafety.cjs");
-const {
-  fsyncDirectory: syncDirectory,
-  fsyncHandle,
-  promoteStagedFile,
-  renameWithRetry,
-  streamVerifiedToStaging,
-} = require("./fileSafety.cjs");
+const { fsyncDirectory: syncDirectory, fsyncHandle, promoteStagedFile, renameWithRetry, streamVerifiedToStaging } = require("./fileSafety.cjs");
+const { writeStemAudio } = require("./stemExport.cjs");
 const {
   ROLE_POLICY,
   assertInlineMediaAsset,
@@ -25,8 +20,8 @@ const AUDIO_NAME = "song.bin";
 const ALBUM_NAME = "album.bin";
 const BACKGROUND_NAME = "background.bin";
 const CHART_NAME = "notes.chart";
-const LITE_GENERATOR_ID = "autochart.fretformer.v2-lite-onnx";
 const MANIFEST_NAME = "song.json";
+const EXPORT_CACHE_NAME = ".export-cache";
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]+$/;
 const SOURCE_ASSET = Symbol("autochart.library.sourceAsset");
 const CLONE_HERO_ASSET_NAMES = [
@@ -44,6 +39,11 @@ const CLONE_HERO_ASSET_NAMES = [
   "song.aiff",
   "song.aif",
   "song.mp4",
+  // Part stems of a "Mute a part on a miss" export (stemExport.cjs).
+  "guitar.ogg",
+  "bass.ogg",
+  "drums.ogg",
+  "vocals.ogg",
   "album.png",
   "album.jpg",
   "background.png",
@@ -327,81 +327,83 @@ async function assertProjectTransactionState(root, candidate, expectedProject, s
   }
 }
 
-async function promoteStagedProject({
+// The identity of a folder (not followed through a link), or null if missing.
+async function folderState(folder) {
+  let stat;
+  try {
+    stat = await fs.lstat(folder);
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw err;
+  }
+  return { path: folder, device: stat.dev, inode: stat.ino };
+}
+
+function sameInode(left, right) {
+  return Boolean(left && right) && left.device === right.device && left.inode === right.inode;
+}
+
+// Swaps a staged folder into place. The folder it replaces (`expected`, null
+// if none) moves to `backup` first. If anything fails before the stage lands,
+// both move back. `inspect` reads a folder's identity (null if missing) and
+// `assertRoot` re-checks the folder they sit in; each caller supplies its own.
+async function swapStagedFolder({
+  label,
   root,
-  rootState,
-  candidate,
-  expectedProject,
-  stageState,
+  assertRoot,
+  inspect,
+  destination,
   backup,
-  beforeStagePromote,
+  stage,
+  expected,
+  beforePromote,
 }) {
-  await assertRootState(root, rootState);
-  await assertProjectTransactionState(root, candidate, expectedProject, stageState);
+  const noun = label.toLowerCase();
   let backedUp = false;
   let promoted = false;
   try {
-    if (expectedProject) {
-      // OneDrive / Windows search often lock the live project folder briefly;
-      // retry the backup rename instead of failing the whole generate/save.
-      await renameWithRetry(candidate, backup);
+    if (expected) {
+      await renameWithRetry(destination, backup);
       backedUp = true;
-      const backupState = await directoryState(root, backup);
-      if (
-        backupState.device !== expectedProject.device ||
-        backupState.inode !== expectedProject.inode
-      ) {
-        throw new Error("Project directory changed during promotion.");
+      if (!sameInode(await inspect(backup), expected)) {
+        throw new Error(`${label} directory changed during promotion.`);
       }
     }
-    await beforeStagePromote?.();
-    await assertRootState(root, rootState);
-    const occupiedDestination = await directoryState(root, candidate, { allowMissing: true });
-    if (occupiedDestination) {
-      throw new Error("Project destination changed during promotion.");
+    await beforePromote?.();
+    await assertRoot();
+    if (await inspect(destination, { allowMissing: true })) {
+      throw new Error(`${label} destination changed during promotion.`);
     }
-    const currentStage = await directoryState(root, stageState.path);
-    if (
-      currentStage.device !== stageState.device ||
-      currentStage.inode !== stageState.inode
-    ) {
-      throw new Error("Project staging directory changed during promotion.");
+    if (!sameInode(await inspect(stage.path), stage)) {
+      throw new Error(`${label} staging directory changed during promotion.`);
     }
-    if (backedUp) {
-      const currentBackup = await directoryState(root, backup);
-      if (
-        currentBackup.device !== expectedProject.device ||
-        currentBackup.inode !== expectedProject.inode
-      ) {
-        throw new Error("Project backup changed during promotion.");
-      }
+    if (backedUp && !sameInode(await inspect(backup), expected)) {
+      throw new Error(`${label} backup changed during promotion.`);
     }
-    await renameWithRetry(stageState.path, candidate);
+    await syncDirectory(root);
+    await renameWithRetry(stage.path, destination);
     promoted = true;
     await syncDirectory(root);
   } catch (promotionError) {
     try {
       if (promoted) {
-        const current = await directoryState(root, candidate);
-        if (
-          current.device !== stageState.device ||
-          current.inode !== stageState.inode
-        ) {
-          throw new Error("Promoted project changed before rollback.");
+        if (!sameInode(await inspect(destination), stage)) {
+          throw new Error(`Promoted ${noun} changed before rollback.`);
         }
-        await renameWithRetry(candidate, stageState.path);
+        await renameWithRetry(destination, stage.path);
         promoted = false;
       }
       if (backedUp) {
-        const current = await directoryState(root, candidate, { allowMissing: true });
-        if (current) throw new Error("Project destination is occupied during rollback.");
-        await renameWithRetry(backup, candidate);
+        if (await inspect(destination, { allowMissing: true })) {
+          throw new Error(`${label} destination is occupied during rollback.`);
+        }
+        await renameWithRetry(backup, destination);
         backedUp = false;
       }
       await syncDirectory(root);
     } catch (rollbackError) {
       const error = new Error(
-        `Project save failed and the prior project could not be restored. ` +
+        `${label} save failed and the prior ${noun} could not be restored. ` +
         `Its backup remains at ${backup}. ${promotionError.message} ` +
         `Rollback failed: ${rollbackError.message}`
       );
@@ -416,29 +418,105 @@ async function promoteStagedProject({
       await fs.rm(backup, { recursive: true, force: true });
       await syncDirectory(root);
     } catch (cleanupError) {
-      // The new project is already durably promoted. Keep the exact prior
+      // The new folder is already durably promoted. Keep the exact prior
       // backup rather than reporting a false save failure or deleting it by a
       // broader cleanup path.
-      console.error(`Saved project, but could not remove prior backup at ${backup}: ${cleanupError.message}`);
+      console.error(`Saved ${noun}, but could not remove prior backup at ${backup}: ${cleanupError.message}`);
     }
   }
 }
 
-async function copyProjectContents(sourceDir, stageDir) {
-  const entries = await fs.readdir(sourceDir);
-  for (const name of entries) {
-    await fs.cp(path.join(sourceDir, name), path.join(stageDir, name), {
-      // Independent copy-on-write files on APFS/Btrfs/etc.; ordinary copies on
-      // filesystems without cloning. Never hard-link mutable project files.
-      mode: COPYFILE_FICLONE,
-      recursive: true,
+async function promoteStagedProject({
+  root,
+  rootState,
+  candidate,
+  expectedProject,
+  stageState,
+  backup,
+  beforeStagePromote,
+}) {
+  await assertRootState(root, rootState);
+  await assertProjectTransactionState(root, candidate, expectedProject, stageState);
+  await swapStagedFolder({
+    label: "Project",
+    root,
+    assertRoot: () => assertRootState(root, rootState),
+    inspect: (folder, options) => directoryState(root, folder, options),
+    destination: candidate,
+    backup,
+    stage: stageState,
+    expected: expectedProject,
+    beforePromote: beforeStagePromote,
+  });
+}
+
+// Links a file into a stage, or copies it where links don't work (FAT/exFAT,
+// some network shares). Returns false if it had to copy.
+async function linkOrCopyFile(source, target) {
+  try {
+    await fs.link(source, target);
+    return true;
+  } catch (err) {
+    if (err?.code === "EEXIST") throw err;
+    await fs.cp(source, target, {
+      mode: COPYFILE_EXCL | COPYFILE_FICLONE,
       force: false,
       errorOnExist: true,
-      dereference: false,
-      verbatimSymlinks: true,
+      // Export cache names come from the media's modified time.
       preserveTimestamps: true,
     });
+    return false;
   }
+}
+
+// A save stages a new project folder next to the old one. Media and export
+// cache files are linked into it, not copied: nothing writes those files in
+// place (every write goes to a new file renamed into place), so the stage
+// and the old folder can share them. song.json and the chart are copied, as
+// are any files this code doesn't know, so a save never shares a file it
+// might rewrite.
+function linkedProjectFile(relative, linkedNames) {
+  return relative.startsWith(`${EXPORT_CACHE_NAME}/`) || linkedNames.has(relative);
+}
+
+// Returns the names it linked: those files hold nothing new, so the save
+// doesn't sync them (on Windows a sync opens a file for writing, which a
+// file another program has open can refuse).
+async function copyProjectContents(sourceDir, stageDir, manifest = null) {
+  const linked = new Set();
+  const linkedNames = new Set([
+    manifest?.assets?.audio,
+    manifest?.assets?.albumArt,
+    manifest?.assets?.background?.file,
+  ].filter((name) => typeof name === "string" && name && name !== MANIFEST_NAME));
+  const visit = async (relativeDir) => {
+    const entries = await fs.readdir(path.join(sourceDir, relativeDir), { withFileTypes: true });
+    for (const entry of entries) {
+      const relative = relativeDir ? `${relativeDir}/${entry.name}` : entry.name;
+      const source = path.join(sourceDir, relative);
+      const target = path.join(stageDir, relative);
+      if (entry.isDirectory()) {
+        await fs.mkdir(target);
+        await visit(relative);
+      } else if (entry.isFile() && linkedProjectFile(relative, linkedNames)) {
+        if (await linkOrCopyFile(source, target)) linked.add(relative);
+      } else {
+        await fs.cp(source, target, {
+          // Independent copy-on-write files on APFS/Btrfs/etc.; ordinary copies on
+          // filesystems without cloning.
+          mode: COPYFILE_FICLONE,
+          recursive: true,
+          force: false,
+          errorOnExist: true,
+          dereference: false,
+          verbatimSymlinks: true,
+          preserveTimestamps: true,
+        });
+      }
+    }
+  };
+  await visit("");
+  return linked;
 }
 
 const projectWrites = new Map();
@@ -451,6 +529,12 @@ function serializeProjectWrite(context, id, operation) {
   const cleanup = () => { if (projectWrites.get(key) === task) projectWrites.delete(key); };
   task.then(cleanup, cleanup);
   return task;
+}
+
+// Settles once no project write is left running (a write queued meanwhile
+// is waited for too).
+async function waitForProjectWrites() {
+  while (projectWrites.size) await Promise.allSettled([...projectWrites.values()]);
 }
 
 function saveSong(context, payload, options = {}) {
@@ -467,12 +551,18 @@ function updateSong(context, id, update) {
 }
 
 function patchSong(context, payload) {
-  const patch = payload.record;
-  return updateSong(context, patch.id, (existing) => {
+  const { removedVersions = [], ...patch } = payload.record;
+  return updateSong(context, patch.id, async (existing) => {
+    // The rule for takes a patch didn't send (shared/takeMerge.js).
+    const { withStoredTakes, withStoredParts } = await import("../shared/takeMerge.js");
     const record = { ...existing, ...patch, updatedAt: Date.now() };
     for (const key of ["meta", "settings", "chart", "assets"]) {
       if (patch[key]) record[key] = { ...existing[key], ...patch[key] };
     }
+    if (patch.versions !== undefined) {
+      record.versions = withStoredTakes(patch.versions, existing.versions, removedVersions);
+    }
+    if (patch.parts) record.parts = withStoredParts(patch.parts, existing.parts);
     return { ...payload, record };
   });
 }
@@ -480,10 +570,20 @@ function patchSong(context, payload) {
 async function saveSongUnlocked(context, payload, options = {}) {
   const record = payload?.record;
   if (!record?.id) throw new Error("Song record must include an id.");
-  // A library listing leaves the takes' charts out; saving one would drop them.
-  if (Array.isArray(record.versions) && record.versions.some((v) => v?.chart?.hasText && !v.chart.text)) {
+  // A library listing leaves the takes' charts and the parts out; saving one would drop them.
+  if (record.partSummary || (Array.isArray(record.versions) && record.versions.some((v) => v?.chart?.hasText && !v.chart.text))) {
     throw new Error("Cannot save a project listing; read the project in full first.");
   }
+  forgetSummary(record.id);
+  try {
+    return await writeSong(context, payload, options);
+  } finally {
+    forgetSummary(record.id);
+  }
+}
+
+async function writeSong(context, payload, options = {}) {
+  const record = payload.record;
   const id = safeSongId(record.id);
   const root = await canonicalProjectRoot(context, { create: true });
   const rootStat = await fs.lstat(root);
@@ -511,7 +611,7 @@ async function saveSongUnlocked(context, payload, options = {}) {
     }
     await fs.mkdir(stage);
     stageState = await directoryState(root, stage);
-    if (expectedProject) await copyProjectContents(expectedProject.path, stage);
+    const linked = expectedProject ? await copyProjectContents(expectedProject.path, stage, existing) : new Set();
     const assertIdentity = async () => {
       await options.beforeWrite?.();
       await assertRootState(root, rootState);
@@ -604,7 +704,7 @@ async function saveSongUnlocked(context, payload, options = {}) {
       assertIdentity
     );
     await validateManifest(stage, manifest, id);
-    await syncStagedExport(stage);
+    await syncStagedExport(stage, linked);
     await options.beforePromote?.();
     await promoteStagedProject({
       root,
@@ -786,8 +886,74 @@ async function readManifest(dir, expectedId = path.basename(dir)) {
   return validateManifest(dir, manifest, expectedId);
 }
 
+// A save swaps its staged copy in by moving the project folder to a backup
+// first (projectWorkPath). A process that died between the two moves leaves
+// the project only in its backup, and a stage it never moved in. The first
+// listing moves such a backup back and removes those stages. Folders of a
+// process still running are left alone, and nothing is followed through a link.
+const WORK_FOLDER_RE = /^\.([a-zA-Z0-9_-]+)\.autochart-(stage|backup|export)-(\d+)-[0-9a-f-]{36}$/;
+const recoveredRoots = new Map();
+
+function processRunning(pid) {
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+async function realFolder(folder) {
+  try {
+    const stat = await fs.lstat(folder);
+    return stat.isDirectory() && !stat.isSymbolicLink();
+  } catch (err) {
+    if (err?.code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+async function recoverInterruptedSaves(context, root) {
+  const entries = await fs.readdir(root, { withFileTypes: true });
+  const leftovers = entries
+    .map((ent) => ({ ent, match: WORK_FOLDER_RE.exec(ent.name) }))
+    .filter(({ ent, match }) => match && ent.isDirectory() && !processRunning(Number(match[3])))
+    .map(({ ent, match }) => ({ folder: path.join(root, ent.name), id: match[1], kind: match[2] }))
+    .filter(({ folder }) => isStrictChild(root, folder) && path.dirname(folder) === root);
+  for (const { folder, id } of leftovers.filter((item) => item.kind === "backup")) {
+    await serializeProjectWrite(context, id, async () => {
+      const project = path.join(root, id);
+      if (!(await realFolder(folder)) || await folderState(project)) return;
+      await renameWithRetry(folder, project);
+      await syncDirectory(root);
+      console.warn(`[library] Restored project ${id} from an interrupted save.`);
+    });
+  }
+  for (const { folder, id } of leftovers.filter((item) => item.kind === "stage" || item.kind === "export")) {
+    await serializeProjectWrite(context, id, async () => {
+      if (!(await realFolder(folder))) return;
+      await fs.rm(folder, { recursive: true, force: true });
+    });
+  }
+}
+
+// Once per projects folder in this process; a failed pass is tried again.
+function recoverInterruptedSavesOnce(context, root) {
+  if (!recoveredRoots.has(root)) {
+    const pass = recoverInterruptedSaves(context, root);
+    recoveredRoots.set(root, pass);
+    pass.catch((err) => {
+      recoveredRoots.delete(root);
+      console.error(`[library] Could not recover interrupted saves: ${err.message || err}`);
+    });
+  }
+  return recoveredRoots.get(root).catch(() => {});
+}
+
 async function listSongs(context) {
   const root = await canonicalProjectRoot(context, { create: true });
+  await recoverInterruptedSavesOnce(context, root);
   const entries = await fs.readdir(root, { withFileTypes: true });
   const results = await Promise.all(entries
     .filter((ent) => ent.isDirectory() && SAFE_ID_RE.test(ent.name))
@@ -802,33 +968,64 @@ async function listSongs(context) {
   return records.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
-// The library page's listing: every project without its takes' chart text
-// and generation provenance, which are nearly all of a manifest's size and
-// would otherwise cross IPC on every visit. Projects are read in full when
-// opened, exported or saved.
-async function listSongSummaries(context) {
-  const { chartTimingKey } = await import("../shared/timingSignature.js");
-  return (await listSongs(context)).map((record) => ({
-    ...record,
-    versions: Array.isArray(record.versions)
-      ? record.versions.map((version) => versionSummary(version, chartTimingKey))
-      : record.versions,
-  }));
+// The library page's listing: every project without its takes' charts, its
+// parts' takes and its stems' details (shared/librarySummary.js), which are
+// nearly all of a manifest's size and would otherwise cross IPC on every
+// visit. Projects are read in full when opened, exported or saved.
+// Listings are kept by project folder while its song.json is unchanged.
+const summaryCache = new Map();
+
+function forgetSummary(id) {
+  let name;
+  try {
+    name = safeSongId(id);
+  } catch {
+    return;
+  }
+  for (const key of summaryCache.keys()) if (path.basename(key) === name) summaryCache.delete(key);
 }
 
-function versionSummary({ chart, provenance, ...version }, chartTimingKey) {
-  // An imported chart keeps its text: the Library reads which difficulties it
-  // ships to fill the final chart (shared/finalSlots.js importedFinalSlotSeed).
-  if (version.source === "imported-chart") {
-    return { ...version, chart, ...(provenance?.sourceTransform ? { provenance: { sourceTransform: provenance.sourceTransform } } : {}) };
+// `coverUrl(id, fileName, revision)` gives each listing its album art's URL.
+async function listSongSummaries(context, { coverUrl = null } = {}) {
+  const { chartTimingKey } = await import("../shared/timingSignature.js");
+  const { librarySummary } = await import("../shared/librarySummary.js");
+  const root = await canonicalProjectRoot(context, { create: true });
+  await recoverInterruptedSavesOnce(context, root);
+  const entries = await fs.readdir(root, { withFileTypes: true });
+  const seen = new Set();
+  const results = await Promise.all(entries
+    .filter((ent) => ent.isDirectory() && SAFE_ID_RE.test(ent.name))
+    .map(async (ent) => {
+      try {
+        const dir = await canonicalProjectDir(context, ent.name);
+        seen.add(dir);
+        const stat = await fs.lstat(path.join(dir, MANIFEST_NAME));
+        const cached = summaryCache.get(dir);
+        if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.ino === stat.ino) return cached;
+        const manifest = await readManifest(dir);
+        let cover = null;
+        if (manifest.assets?.albumArt) {
+          try {
+            const art = await mediaAssetIn(dir, manifest, manifest.assets.albumArt, "albumArt");
+            cover = { name: art.name, revision: `${art.size}-${art.lastModified}` };
+          } catch {
+            /* the Library asks for it on its own */
+          }
+        }
+        const entry = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, summary: librarySummary(manifest, chartTimingKey), cover };
+        summaryCache.set(dir, entry);
+        return entry;
+      } catch {
+        return null; /* skip corrupt or unsafe project folders */
+      }
+    }));
+  for (const key of summaryCache.keys()) {
+    if (path.dirname(key) === root && !seen.has(key)) summaryCache.delete(key);
   }
-  const { text, ...chartRest } = chart || {};
-  return {
-    ...version,
-    // The timing key lets the Library tell when takes can't share a final chart.
-    chart: { ...chartRest, hasText: Boolean(text), timingKey: chartTimingKey(text || "") },
-    ...(provenance?.sourceTransform ? { provenance: { sourceTransform: provenance.sourceTransform } } : {}),
-  };
+  return results
+    .filter(Boolean)
+    .map(({ summary, cover }) => (cover && coverUrl ? { ...summary, coverUrl: coverUrl(summary.id, cover.name, cover.revision) } : summary))
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
 function getSong(context, id) {
@@ -888,9 +1085,14 @@ async function getAssetSource(context, id, fileName) {
 }
 
 async function getMediaAssetSource(context, id, fileName, expectedRole = "") {
-  const name = strictFileName(fileName, "project media asset");
+  // A bad name is refused before anything in the project is read.
+  strictFileName(fileName, "project media asset");
   const projectDir = await canonicalProjectDir(context, id);
-  const manifest = await readManifest(projectDir);
+  return mediaAssetIn(projectDir, await readManifest(projectDir), fileName, expectedRole);
+}
+
+async function mediaAssetIn(projectDir, manifest, fileName, expectedRole = "") {
+  const name = strictFileName(fileName, "project media asset");
   const declared = [
     manifest.assets?.audio
       ? { name: manifest.assets.audio, role: "audio" }
@@ -942,49 +1144,6 @@ async function getMediaAssetSource(context, id, fileName, expectedRole = "") {
   };
 }
 
-// Lite charts say so in the loading phrase, so they aren't taken for
-// Fretformer 2's.
-function generatedWith(meta) {
-  const generators = String(meta.autochart_generator || "").split(",");
-  return generators.includes(LITE_GENERATOR_ID) ? "Generated with Autochart (Fretformer 2 Lite)." : "Generated with Autochart.";
-}
-
-function buildSongIni(meta, settings, resources = {}) {
-  const lines = ["[song]"];
-  const iniValue = (value) => String(value ?? "").replace(/\r\n?|[\n\u2028\u2029]/g, " ").trim();
-  const fields = [
-    ["name", iniValue(meta.title) || "Untitled"],
-    ["artist", meta.artist],
-    ["album", meta.album],
-    ["year", meta.year],
-    ["genre", meta.genre],
-    ["charter", meta.charter],
-    // Clone Hero / YARG song pack source, for sorting and filtering in-game.
-    ["source", "Autochart"],
-    ["autochart_provenance_version", meta.autochart_provenance_version],
-    ["autochart_ai_generated", meta.autochart_ai_generated],
-    ["autochart_generated_difficulties", meta.autochart_generated_difficulties],
-    ["autochart_generator", meta.autochart_generator],
-    // Marks the folder as an Autochart export so a later export may replace it.
-    ["autochart_export", "1"],
-    ["loading_phrase", meta.autochart_ai_generated === "true"
-      ? `Contains AI-generated guitar difficulties: ${meta.autochart_generated_difficulties}. ${generatedWith(meta)}`
-      : ""],
-    ["song_length", meta.durationSec ? Math.round(meta.durationSec * 1000) : ""],
-    // No diff_guitar/diff_band tier: YARG and Clone Hero parse those as integer
-    // star tiers (0-6) and we have no honest tier for a generated chart, so the
-    // games fall back to their "unset" display instead of garbage values.
-    ["background", resources.background || ""],
-    ["video", resources.video || ""],
-    ["video_start_time", resources.video ? resources.videoStartTime ?? 0 : ""],
-  ];
-  for (const [key, val] of fields) {
-    const value = iniValue(val);
-    if (value) lines.push(`${key} = ${value}`);
-  }
-  return lines.join("\n") + "\n";
-}
-
 function cloneHeroBackgroundName(bg) {
   const file = String(bg?.file || "").toLowerCase();
   const type = bg?.type || "image";
@@ -1001,9 +1160,6 @@ function cloneHeroAlbumName(file) {
   return "album.png";
 }
 
-function cloneHeroAudioName() {
-  return "song.ogg";
-}
 
 function runFfmpeg(args) {
   const bin = resolveFfmpegPath();
@@ -1041,7 +1197,7 @@ function runFfmpeg(args) {
 }
 
 async function writeCloneHeroAudio(src, destDir, sourceFileName, cacheDir, leadInSilenceMs = 0) {
-  const destName = cloneHeroAudioName();
+  const destName = "song.ogg";
   const dest = path.join(destDir, destName);
   if (isOggAudioAsset(sourceFileName) && !leadInSilenceMs) {
     await fs.copyFile(src, dest, COPYFILE_FICLONE);
@@ -1182,11 +1338,18 @@ async function chartForExport(song, versionId) {
   if (!chartText) throw new Error("Selected chart version has no notes.chart data.");
 
   const { exportChartMetadata } = await import("../shared/chartProvenance.js");
-  const metadata = exportChartMetadata(version || { ...song, chart: { text: chartText } }, song.meta, versions);
+  const { withPartTracks } = await import("../shared/partTracks.js");
+  const { versionLeadInMs } = await import("../shared/projectFile.js");
+  // The drums and bass in their final slots join the chart.
+  const merged = withPartTracks(chartText, song, versionLeadInMs(version));
+  const metadata = exportChartMetadata(
+    version ? { ...version, chart: { ...version.chart, text: merged.chartText } } : { ...song, chart: { text: merged.chartText } },
+    song.meta, versions, merged.parts
+  );
   return {
     chartText: metadata.chartText,
+    parts: merged.parts,
     songMeta: metadata.meta,
-    settings: { ...(song.settings || {}), ...(version?.settings || {}) },
     meta: version?.meta || {},
     versionId: version?.id || null,
   };
@@ -1238,15 +1401,6 @@ function siblingWorkPath(destDir, label) {
   );
 }
 
-async function pathExists(filePath) {
-  try {
-    await fs.lstat(filePath);
-    return true;
-  } catch (err) {
-    if (err?.code === "ENOENT") return false;
-    throw err;
-  }
-}
 async function exportDestinationState(destDir) {
   let stat;
   try {
@@ -1359,60 +1513,34 @@ async function syncFile(filePath) {
   }
 }
 
-async function syncStagedExport(stageDir) {
+async function syncStagedExport(stageDir, skip = new Set()) {
   const entries = await fs.readdir(stageDir, { withFileTypes: true });
   for (const entry of entries) {
-    if (entry.isFile()) await syncFile(path.join(stageDir, entry.name));
+    if (entry.isFile() && !skip.has(entry.name)) await syncFile(path.join(stageDir, entry.name));
   }
   await syncDirectory(stageDir);
 }
 
-async function promoteStagedExport(stageDir, destDir, expectedDestination) {
+async function promoteStagedExport(stage, destDir, expectedDestination, parentState) {
   const parent = path.dirname(path.resolve(destDir));
-  const backupDir = siblingWorkPath(destDir, "backup");
-  let backedUp = false;
-  let promoted = false;
-
   const currentDestination = await exportDestinationState(destDir);
   if (!sameDestinationState(expectedDestination, currentDestination)) {
     throw new Error("Export destination changed while the replacement was being prepared.");
   }
-  if (currentDestination) {
-    await renameWithRetry(destDir, backupDir);
-    backedUp = true;
-  }
-
-  try {
-    await syncDirectory(parent);
-    await renameWithRetry(stageDir, destDir);
-    promoted = true;
-    await syncDirectory(parent);
-  } catch (promotionError) {
-    try {
-      if (promoted && await pathExists(destDir)) {
-        await renameWithRetry(destDir, stageDir);
+  await swapStagedFolder({
+    label: "Export",
+    root: parent,
+    assertRoot: async () => {
+      if (!sameInode(await folderState(parent), parentState)) {
+        throw new Error("Export folder changed during save.");
       }
-      if (backedUp) {
-        await renameWithRetry(backupDir, destDir);
-        backedUp = false;
-      }
-      await syncDirectory(parent);
-    } catch (rollbackError) {
-      const error = new Error(
-        `Export promotion failed and the prior export could not be restored. ` +
-        `Its backup remains at ${backupDir}. ${promotionError.message} ` +
-        `Rollback failed: ${rollbackError.message}`
-      );
-      error.cause = promotionError;
-      throw error;
-    }
-    throw promotionError;
-  }
-
-  if (backedUp) {
-    await fs.rm(backupDir, { recursive: true, force: true });
-    await syncDirectory(parent);
-  }
+    },
+    inspect: (folder) => folderState(folder),
+    destination: destDir,
+    backup: siblingWorkPath(destDir, "backup"),
+    stage,
+    expected: currentDestination,
+  });
 }
 
 /**
@@ -1420,21 +1548,97 @@ async function promoteStagedExport(stageDir, destDir, expectedDestination) {
  * @param {string} songId
  * @param {string} destDir
  */
+// An export works from a snapshot of the project taken under its lock (the
+// media and export cache linked, song.json and the chart copied), so a save
+// during the export's FFmpeg step can't swap the folder from under it. The
+// conversions it adds to the snapshot's export cache go back to the project
+// after, under the lock again.
+async function snapshotProjectForExport(context, id) {
+  return serializeProjectWrite(context, id, async () => {
+    const root = await canonicalProjectRoot(context);
+    const dir = await canonicalProjectDir(context, id);
+    const song = await getSongUnlocked(context, id);
+    const work = projectWorkPath(root, id, "export");
+    await fs.mkdir(work);
+    try {
+      await copyProjectContents(dir, work, song);
+    } catch (err) {
+      await fs.rm(work, { recursive: true, force: true });
+      throw err;
+    }
+    return { song, dir: work };
+  });
+}
+
+async function keepExportCache(context, id, snapshotDir) {
+  const snapshotCache = path.join(snapshotDir, EXPORT_CACHE_NAME);
+  let names;
+  try {
+    names = (await fs.readdir(snapshotCache, { withFileTypes: true }))
+      .filter((entry) => entry.isFile() && !entry.name.includes(".tmp-"))
+      .map((entry) => entry.name);
+  } catch (err) {
+    if (err?.code === "ENOENT") return;
+    throw err;
+  }
+  if (!names.length) return;
+  await serializeProjectWrite(context, id, async () => {
+    let dir;
+    try {
+      dir = await canonicalProjectDir(context, id);
+    } catch {
+      return; // The project went away during the export.
+    }
+    const cacheDir = path.join(dir, EXPORT_CACHE_NAME);
+    await fs.mkdir(cacheDir, { recursive: true });
+    for (const name of names) {
+      const target = path.join(cacheDir, name);
+      if (await fileExists(target)) continue;
+      const tmp = `${target}.tmp-${process.pid}-${crypto.randomUUID()}`;
+      try {
+        await linkOrCopyFile(path.join(snapshotCache, name), tmp);
+        await renameWithRetry(tmp, target);
+      } finally {
+        await fs.rm(tmp, { force: true });
+      }
+    }
+  });
+}
+
 async function exportSongToFolder(userDataPath, songId, destDir, options = {}) {
+  const snapshot = await snapshotProjectForExport(userDataPath, songId);
+  try {
+    const result = await exportSnapshotToFolder(userDataPath, songId, snapshot, destDir, options);
+    try {
+      await keepExportCache(userDataPath, songId, snapshot.dir);
+    } catch (err) {
+      console.warn(`[library] Could not keep the export's converted media: ${err.message || err}`);
+    }
+    return result;
+  } finally {
+    await fs.rm(snapshot.dir, { recursive: true, force: true });
+  }
+}
+
+async function exportSnapshotToFolder(userDataPath, songId, snapshot, destDir, options = {}) {
   const appUserDataPath = getUserDataPath(userDataPath);
-  const internalDir = await canonicalProjectDir(userDataPath, songId);
-  const exportCacheDir = path.join(internalDir, ".export-cache");
-  const song = await getSong(userDataPath, songId);
+  const internalDir = snapshot.dir;
+  const exportCacheDir = path.join(internalDir, EXPORT_CACHE_NAME);
+  const song = snapshot.song;
   const exportChart = await chartForExport(song, options.versionId);
   const bg = song.assets?.background;
   const backgroundName = bg?.file ? cloneHeroBackgroundName(bg) : "";
   const projectFile = await import("../shared/projectFile.js");
+  const { buildSongIni } = await import("../shared/songIni.js");
   const exportVersion = (song.versions || []).find((v) => v.id === exportChart.versionId) || null;
   // The audio holds the longest lead-in any take was charted with, so the
   // project file can bring every take back; this take moves later by the rest.
   const takeLeadInMs = projectFile.versionLeadInMs(exportVersion || { meta: exportChart.meta });
   const leadInSilenceMs = projectFile.audioLeadInMs(song, exportVersion || { meta: exportChart.meta });
   const chartText = projectFile.delayChart(exportChart.chartText, leadInSilenceMs - takeLeadInMs).chartText;
+  // Sung vocals make the chart a notes.mid; otherwise the words go in the .chart.
+  const { exportNotesFile } = await import("../shared/vocalsExport.js");
+  const notesFile = exportNotesFile(chartText, song, leadInSilenceMs);
   const analysisAudioPath = String(exportChart.meta?.analysisAudioPath || "");
   const configuredCacheFolder =
     userDataPath && typeof userDataPath === "object"
@@ -1474,58 +1678,84 @@ async function exportSongToFolder(userDataPath, songId, destDir, options = {}) {
     // The exported audio has silence prepended, but the source video does not.
     // Clone Hero and YARG use negative values to delay video playback.
     videoStartTime: bg?.type === "video" && leadInSilenceMs > 0 ? -leadInSilenceMs : 0,
+    proDrums: exportChart.parts.drums.difficulties.length > 0 && !exportChart.parts.drums.orange,
+    ...notesFile.ini,
   };
   const exportedDurationSec = Number(exportChart.meta?.durationSec) > 0
     ? Number(exportChart.meta.durationSec) + (leadInSilenceMs - takeLeadInMs) / 1000
     : Number(song.meta?.durationSec || 0) + leadInSilenceMs / 1000;
   const tables = await exportTables(song, exportVersion, engineCacheRoots, projectFile);
-  const projectJson = await projectFile.buildProjectFile(song, {
-    version: exportVersion,
-    chartText,
-    stemSets: tables.map((table) => table.stemSet),
-  });
+  // "Mute a part on a miss": the charted parts whose sound goes out as its
+  // own stem file, when the separation the export's audio was made with can
+  // provide them at the audio's lead-in. Otherwise the export is as before.
+  let stemNames = [];
+  if (options.exportStems) {
+    const { chartedStems, separationLeadInMs } = await import("../shared/stemSplit.js");
+    const separation = projectFile.separationForVersion(song, exportVersion, leadInSilenceMs);
+    stemNames = separation && separationLeadInMs(separation) === leadInSilenceMs && tables.length
+      ? chartedStems({ chartText, parts: exportChart.parts, sungVocals: notesFile.sungVocals === true })
+      : [];
+  }
   const resolvedDestDir = path.resolve(destDir);
   const parentDir = path.dirname(resolvedDestDir);
   const stageDir = siblingWorkPath(resolvedDestDir, "stage");
   await fs.mkdir(parentDir, { recursive: true });
+  const parentState = await folderState(parentDir);
   const destinationState = await exportDestinationState(resolvedDestDir);
   if (destinationState) await assertReplaceableExportDestination(resolvedDestDir);
 
+  let stageState = null;
+  let songStems = [];
   try {
     if (destinationState) {
-      await fs.cp(resolvedDestDir, stageDir, {
-        mode: COPYFILE_FICLONE,
-        // Preserve user-added files, but skip assets this export replaces.
-        // YARG resolves names case-insensitively and prefers MIDI over .chart.
-        filter: async (source) => {
-          const name = path.basename(source).toLowerCase();
-          if (path.dirname(source) !== resolvedDestDir ||
-              !(CLONE_HERO_ASSET_SET.has(name) || projectFile.isProjectFileName(name))) return true;
-          // A directory with a managed filename may contain user data. As with
-          // the previous non-recursive removal, refuse to replace it.
-          if ((await fs.lstat(source)).isDirectory()) {
-            throw new Error(`Cannot replace export asset directory: ${path.basename(source)}`);
-          }
-          return false;
-        },
-        recursive: true,
-        force: false,
-        errorOnExist: true,
-        dereference: false,
-        verbatimSymlinks: true,
-        preserveTimestamps: true,
-      });
+      try {
+        await fs.cp(resolvedDestDir, stageDir, {
+          mode: COPYFILE_FICLONE,
+          // Preserve user-added files, but skip assets this export replaces.
+          // YARG resolves names case-insensitively and prefers MIDI over .chart.
+          filter: async (source) => {
+            const name = path.basename(source).toLowerCase();
+            if (path.dirname(source) !== resolvedDestDir ||
+                !(CLONE_HERO_ASSET_SET.has(name) || projectFile.isProjectFileName(name))) return true;
+            // A directory with a managed filename may contain user data. As with
+            // the previous non-recursive removal, refuse to replace it.
+            if ((await fs.lstat(source)).isDirectory()) {
+              throw new Error(`Cannot replace export asset directory: ${path.basename(source)}`);
+            }
+            return false;
+          },
+          recursive: true,
+          force: false,
+          errorOnExist: true,
+          dereference: false,
+          verbatimSymlinks: true,
+          preserveTimestamps: true,
+        });
+      } catch (copyError) {
+        // cp creates the folder itself; keep its identity so a partial copy is still cleaned up.
+        stageState = await folderState(stageDir);
+        throw copyError;
+      }
     } else {
       await fs.mkdir(stageDir);
     }
-    await atomicWrite(path.join(stageDir, "notes.chart"), chartText);
+    stageState = await folderState(stageDir);
+    await atomicWrite(path.join(stageDir, notesFile.name), notesFile.data);
     await atomicWrite(
       path.join(stageDir, "song.ini"),
-      buildSongIni({ ...exportChart.songMeta, durationSec: exportedDurationSec }, exportChart.settings, iniResources)
+      buildSongIni({ ...exportChart.songMeta, durationSec: exportedDurationSec }, iniResources)
     );
 
     if (audioSourcePath) {
-      await writeCloneHeroAudio(audioSourcePath, stageDir, path.basename(audioSourcePath), exportCacheDir, padAudioMs);
+      // Part stems replace song.ogg with the song minus them; anything the
+      // split can't do falls back to the single file.
+      const stemResult = stemNames.length
+        ? await writeStemAudio({ audioSourcePath, padAudioMs, tables, stems: stemNames, stageDir })
+        : null;
+      if (!stemResult) {
+        await writeCloneHeroAudio(audioSourcePath, stageDir, path.basename(audioSourcePath), exportCacheDir, padAudioMs);
+      }
+      songStems = stemResult?.stems || [];
     }
     if (preparedAlbum) {
       await atomicWrite(path.join(stageDir, preparedAlbum.name), preparedAlbum.data);
@@ -1535,16 +1765,33 @@ async function exportSongToFolder(userDataPath, songId, destDir, options = {}) {
     if (backgroundAsset) {
       await writeCloneHeroBackground(backgroundAsset.path, stageDir, bg, exportCacheDir);
     }
+    // The project says which part stems the song audio leaves out, so
+    // opening the folder adds them back.
+    const projectJson = await projectFile.buildProjectFile(song, {
+      version: exportVersion,
+      chartText: notesFile.name === "notes.chart" ? notesFile.data : chartText,
+      stemSets: tables.map((table) => table.stemSet),
+      songStems,
+    });
     await atomicWrite(path.join(stageDir, projectFile.PROJECT_FILE), projectJson);
     for (const table of tables) {
       await atomicWrite(path.join(stageDir, table.name), await fs.readFile(table.path));
     }
 
     await syncStagedExport(stageDir);
-    await promoteStagedExport(stageDir, resolvedDestDir, destinationState);
+    await promoteStagedExport(stageState, resolvedDestDir, destinationState, parentState);
+    stageState = null;
   } finally {
-    if (await pathExists(stageDir)) {
-      await fs.rm(stageDir, { recursive: true, force: true });
+    if (stageState) {
+      let currentStage = null;
+      try {
+        currentStage = await folderState(stageDir);
+      } catch {
+        // A replaced work path is never recursively removed.
+      }
+      if (sameInode(currentStage, stageState)) {
+        await fs.rm(stageDir, { recursive: true, force: true });
+      }
     }
   }
 
@@ -1571,6 +1818,8 @@ async function exportSongIntoFolder(userDataPath, songId, folder, taken, options
 }
 
 module.exports = {
+  waitForProjectWrites,
+  withProjectWrite: serializeProjectWrite,
   updateSong,
   patchSong,
   SOURCE_ASSET,
@@ -1578,6 +1827,7 @@ module.exports = {
   saveSong,
   listSongs,
   listSongSummaries,
+  forgetSummary,
   getSong,
   getProjectDeletionDetails,
   assetUrl,

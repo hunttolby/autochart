@@ -4,7 +4,7 @@ import * as chartWriter from "@autochart/chart-writer";
 import { DIFF } from "../../data/difficultyMetadata.js";
 import { GAME_LIBRARY_NAME } from "../../data/gameLibrary.js";
 import { parseChart } from "../../lib/chart/parseChart.js";
-import { buildPlayableTrack } from "../../lib/chart/tempoMap.js";
+import { buildPlayablePartTrack } from "../../lib/chart/tempoMap.js";
 import {
   buildEditorPreviewTrack,
   makeEditedVersion,
@@ -17,21 +17,30 @@ import {
 } from "./edit/chartEditor.js";
 import { isUnsupportedGenerationTarget } from "./generationGate.js";
 import { canRetryUsingCpu } from "./hardwareRecovery.js";
+import { mergeScoreEvent } from "./liveDiffusion.js";
 import { mergeSongMap } from "./liveScore.js";
+import { spreadLines } from "../../lib/chart/lyrics.js";
 import {
   beginExclusiveMediaTransaction,
   beginMediaRequest,
   buildSourceReplacementRecord,
 } from "./sourceReplacement.js";
-import { createEditorState, editorReducer } from "./edit/editorReducer.js";
-import { MODEL_FAMILIES, defaultGeneratorIdFrom, downloadableFamilyFor, savedGeneratorChoice, selectableGeneratorsFrom } from "../../data/modelFamilies.js";
+import { createEditorState, editorChangeMutates, editorReducer } from "./edit/editorReducer.js";
+
+// Editor changes that keep the doc but aren't edits of their own, for the
+// usage counts (editorChangeMutates needs them saved; they aren't new work).
+const NON_EDIT_OPS = new Set(["undo", "redo", "applyRedo", "pickRedoTakes"]);
+import { CATALOG_DEFAULT_GENERATOR_ID, DEFAULT_INPAINT_GENERATOR_ID, PART_BY_ID, MODEL_FAMILIES, defaultGeneratorIdFrom, downloadableModelForGenerator, generatorPart, partCanInpaint, partGeneratorChoices, partGeneratorFrom, partPickKey, savedGeneratorChoice, selectableGeneratorsFrom } from "../../data/modelFamilies.js";
 import {
   LITE_FAMILY, LITE_GENERATOR_ID, nextSeparationClock, separationIsSlow, separationSecondsLeft,
 } from "./liteOffer.js";
 import { updateAppSettings } from "../../services/appSettings.js";
-import { countUsage, isWebApp } from "../../services/runtimeBridge.js";
+import { count, editFlush, editOp } from "../../services/usageCounts.js";
+import { isWebApp } from "../../services/runtimeBridge.js";
+import { difficultyName as difficultyKey, guitarTakeCounts } from "../../../shared/usageFields.js";
+import { withStoredParts } from "../../../shared/takeMerge.js";
 import { activeModelInstalls, installAssets, subscribeModelInstallEvents, subscribeModelInstalls } from "../../services/modelSetup.js";
-import { generationDownloadSize } from "../../data/generationCatalog.js";
+import { formatSize, generationDownloadSize } from "../../data/generationCatalog.js";
 import {
   DEFAULT_GENERATION_CONTROLS,
   DEFAULT_GENERATOR_ID,
@@ -44,6 +53,7 @@ import {
   descriptorKnobsForGenerator,
   getGenerationPreset,
   generationVersionName,
+  nextTakeNumber,
   normalizeLeadInSilenceSeconds,
   timingDetectorLabel,
 } from "../../data/generationSettings.js";
@@ -65,21 +75,26 @@ import {
   versionSourceVariantKey,
 } from "../../services/finalChart.js";
 import {
+  alignLyrics,
   exportChart,
   cancelGeneration,
+  canAlignLyrics,
   canInpaint,
   generateChart,
+  holdProjectTurn,
   inpaintChart,
   listGenerators,
   prepareDemucs,
   queueSongRunning,
+  releaseProjectTurn,
   requiresPathBackedAudio,
   readEngineCacheFile,
-  readDemucsStem,
+  readEngineCacheUrl,
   saveChartToCloneHeroLibrary,
   subscribeGenerationEvents,
 } from "../../services/generation.js";
 import { isVideoMedia, makeVideoThumbnail, readMediaFileMetadata } from "../../services/mediaMetadata.js";
+import { probeAudioUrlDuration, shouldStreamAudio } from "../../services/audioStreamPolicy.js";
 import { unsupportedSongMessage } from "../../services/browserAudio.js";
 import { resolveVideoBackground } from "../../services/videoPreview.js";
 import useLibraryFolderGate, { isMissingLibraryFolderError } from "../../hooks/useLibraryFolderGate.js";
@@ -87,13 +102,17 @@ import {
   getSongRecord,
   getStoredAssetSource,
   markProjectExported,
-  playableVersionsFromRecord,
+  playableVersion,
+  readVersionsFromRecord,
+  versionsForSave,
   recordToImported,
   saveSongRecord,
   updateSongRecord,
 } from "../../services/songLibrary.js";
 import { DEFAULT_DEMUCS_ID, newSongId } from "../../services/songSchema.js";
-import { queueJobFor, queueJobIdFor, queueRunByJob, stopQueue, subscribeQueue } from "../../services/generationQueue.js";
+import { flushPendingSaves, registerPendingSave } from "../../services/pendingSaves.js";
+import { initialPartSlots, matchedLyricsTake, withLyrics } from "../../services/runInput.js";
+import { queueJobFor, queueJobIdFor, queueRunByJob, stopQueue, subscribeQueue, subscribeQueueRecords } from "../../services/generationQueue.js";
 import {
   generatorDifficultyIds,
   generatorStemSetId,
@@ -102,21 +121,33 @@ import {
   separationStemSet,
   sourceChartPayloadFromVersions,
 } from "../../services/projectRun.js";
-import { msg, t } from "../../i18n/index.js";
+import { msg, t, tn } from "../../i18n/index.js";
+import { modelLabel } from "../../data/humanLabels.js";
+import { isGuitarTake, isImportedGuitarTake } from "../../../shared/finalSlots.js";
+import { exportsWithoutGuitar, hasVocalNotes } from "../../../shared/partTracks.js";
+import { finalPhraseTracks, openingPartFor } from "./partTakes.js";
 import { separationLeadInName } from "./separationNames.js";
 import { renderStemWav } from "./stemRender.js";
 import { stemParts, stemRowsFor } from "./stemSets.js";
+import { isEditTab } from "./WorkTabs.jsx";
 
 export { generatorStemSetId, hasSeparation, separationStemSet };
 
 // Inpaint's model: Fretformer 2 stays the Generate model; its Inpaint
 // sibling rewrites picked bars.
-const INPAINT_GENERATOR_ID = "autochart.fretformer.v2-inpaint-onnx";
 // Families with a fill-in-the-middle model, in the order the picker lists them.
 const FILL_IN_FAMILIES = MODEL_FAMILIES.filter((family) => family.inpaintGeneratorId);
 // The Inpaint model's style knobs, for the browser preview where no generator is listed.
 const INPAINT_FALLBACK_KNOBS = descriptorKnobsForGenerator({ capabilities: { descriptorKnobs: ["speed", "chords", "hopos", "taps", "movement"] } });
 const EMPTY_DETAILS = { title: "", artist: "", album: "", year: "", genre: "", charter: "Autochart" };
+// Timing a lyrics take's words: how far apart stretches done together start
+// their glides on the board, and how long the board stays after the last one
+// starts (LiveScore.jsx LyricsMatchLayer: its stagger, glide and flash).
+const LYRICS_SWEEP_MS = 1100;
+const LYRICS_BOARD_HOLD_MS = 2400;
+// How long a part's takes wait for their next change before they're saved:
+// the Edit tabs make one per click, and every save rewrites the project.
+const PART_SAVE_DELAY_MS = 1200;
 export const MIN_COMPARE_CHARTS = 2;
 export const MAX_COMPARE_CHARTS = 4;
 export const COMPARE_SLOT_LABELS = ["A", "B", "C", "D"];
@@ -212,24 +243,11 @@ function sourceTransformFromControls(controls = {}) {
 }
 
 function sourceTransformFromVersion(version = null) {
-  const transform = version?.provenance?.sourceTransform;
-  if (transform?.key) return transform;
   return sourceTransformFromKey(versionSourceVariantKey(version));
 }
 
 function leadInSilenceMsFromVersion(version = null) {
-  const values = [
-    version?.meta?.leadInSilenceMs,
-    version?.provenance?.sourceTransform?.leadInSilenceMs,
-    version?.settings?.generation?.sourceTransform?.leadInSilenceMs,
-  ];
-  for (const value of values) {
-    const ms = Number(value);
-    if (Number.isFinite(ms) && ms > 0) return ms;
-  }
-  const transform = sourceTransformFromVersion(version);
-  const ms = Number(transform?.leadInSilenceMs || 0);
-  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  return Number(version?.meta?.leadInSilenceMs) || 0;
 }
 
 function demucsArtifactsFromSource(sourceArtifacts = {}, sourceTransforms = []) {
@@ -248,7 +266,7 @@ function demucsArtifactsFromSource(sourceArtifacts = {}, sourceTransforms = []) 
     const stored = items.find(
       (item) =>
         (item.id === defaultId || item.id === DEFAULT_DEMUCS_ID || item.engineId === DEFAULT_DEMUCS_ID) &&
-        (item.sourceVariantKey || item.sourceTransform?.key || "lead-in:0") === transform.key
+        item.sourceVariantKey === transform.key
     );
     return defaultDemucsArtifact(stored, transform);
   });
@@ -260,7 +278,7 @@ function upsertDemucsArtifact(sourceArtifacts, artifact, activeId = null) {
   const normalized = normalizeSourceArtifactsState(sourceArtifacts);
   const items = normalized.demucs.items || [];
   const nextItems = [artifact, ...items.filter((item) => item.id !== artifact.id)];
-  const sourceVariantKey = artifact.sourceVariantKey || artifact.sourceTransform?.key || "lead-in:0";
+  const sourceVariantKey = artifact.sourceVariantKey;
   const activeBySourceVariant = {
     ...normalized.demucs.activeBySourceVariant,
     ...(activeId ? { [sourceVariantKey]: activeId } : {}),
@@ -277,7 +295,23 @@ function upsertDemucsArtifact(sourceArtifacts, artifact, activeId = null) {
   };
 }
 
-const EMPTY_PREVIEW_AUDIO = Object.freeze({ path: "", buffer: null });
+const EMPTY_PREVIEW_AUDIO = Object.freeze({ path: "", buffer: null, url: null, stream: false, duration: 0 });
+
+// Loads a cached engine audio file (padded lead-in analysis audio) for
+// playback: a long/large take returns a streaming { url, stream: true }
+// entry (a Range-capable autochart-media://cache/ URL, never read whole over
+// IPC); a short one returns { buffer } as before.
+async function loadPreviewCacheAudio(analysisPath) {
+  const cacheInfo = await readEngineCacheUrl(analysisPath);
+  if (cacheInfo?.url) {
+    const duration = await probeAudioUrlDuration(cacheInfo.url);
+    if (shouldStreamAudio({ size: cacheInfo.size || 0, durationSeconds: duration })) {
+      return { buffer: null, url: cacheInfo.url, stream: true, duration };
+    }
+  }
+  const buffer = await readEngineCacheFile(analysisPath);
+  return { buffer, url: null, stream: false, duration: 0 };
+}
 // Padded lead-in audio files kept in memory while switching between takes.
 const PREVIEW_AUDIO_CACHE_SIZE = 3;
 
@@ -333,8 +367,8 @@ function tablesKey(artifact, stemSetId) {
   return tables?.path ? `${tables.path}|${JSON.stringify(tables.identity || null)}` : "";
 }
 
-function sourceVariantKeyFromArtifact(artifact = null) {
-  return artifact?.sourceVariantKey || artifact?.sourceTransform?.key || "lead-in:0";
+function sourceVariantKeyFromArtifact(artifact) {
+  return artifact.sourceVariantKey;
 }
 
 // The separation a lead-in's charts use, from its separations (all made with
@@ -424,18 +458,6 @@ function fileBaseName(name) {
   return name.replace(/\.[^/.]+$/, "").replace(/[_.-]+/g, " ").trim();
 }
 
-function formatBytes(bytes) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "";
-  const units = ["B", "KB", "MB", "GB"];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
-}
-
 function cleanPartialNoteLines(lines = []) {
   return lines
     .map((line) => Array.isArray(line) ? line.slice(0, 3).map((value) => Number(value)) : null)
@@ -459,6 +481,7 @@ function mergePartialChartEvent(previous = null, event = {}) {
     eventCount: Number(event.eventCount) || previous?.eventCount || 0,
     noteLineCount: Number(event.noteLineCount) || noteLines.length,
     decodeIssues: event.decodeIssues || previous?.decodeIssues || null,
+    instrument: event.instrument || previous?.instrument || "guitar",
     updatedAt: Date.now(),
   };
 }
@@ -473,6 +496,8 @@ function chartTextFromPartial(live, difficulty = "expert", metadata = {}) {
     charter: "Autochart",
     genre: metadata.genre || "",
     difficulty,
+    // A drum or bass run's lines go in that part's section.
+    ...(live.instrument && live.instrument !== "guitar" ? { track: chartWriter.partTrackSection(live.instrument, difficulty) } : {}),
     resolution: Number(timing.resolution) || 192,
     offset: Number(timing.offset) || 0,
     syncLines,
@@ -487,6 +512,7 @@ export function runAfterEvent(run, event) {
     // opened partway through still shows real step times.
     const at = Number(event.time) || Date.now();
     const status = event.status || "running";
+    const earlier = run.stages?.[event.stage];
     const next = {
       ...run,
       map: mergeSongMap(run.map, event),
@@ -496,8 +522,11 @@ export function runAfterEvent(run, event) {
           status,
           cache: event.cache === "hit",
           downloading: Boolean(event.downloading),
-          since: run.stages?.[event.stage]?.since || Number(event.since) || at,
+          since: earlier?.since || Number(event.since) || at,
           until: status === "running" ? 0 : at,
+          // A download is shown on a step that may not have started: the
+          // step as it was, to go back to when the download ends.
+          ...(event.downloading ? { beforeDownload: earlier?.downloading ? earlier.beforeDownload : earlier || null } : {}),
         },
       },
     };
@@ -505,14 +534,23 @@ export function runAfterEvent(run, event) {
     // fraction. Capture it as a 0..100 in-stage percent so the canonical
     // progress function can map it into the demucs stage range only — it
     // must never leak as the whole-run percent.
-    if (typeof event.progress === "number" && Number.isFinite(event.progress) && event.stage) {
+    //
+    // A download's fraction is not chart progress: the step it falls on has
+    // barely begun, so its own percent would sit at the step's start (2% on a
+    // first run). The browser version reports downloads apart from it, and
+    // every surface shows the download's own percent while one runs.
+    if (typeof event.progress === "number" && Number.isFinite(event.progress) && event.stage && !event.downloading) {
       const frac = Math.max(0, Math.min(1, event.progress));
       next.stageProgress = { ...(run.stageProgress || {}), [event.stage]: frac * 100 };
     }
-    // The browser version's first run downloads the model: bytes across
-    // the whole download, for the live board.
-    if (event.downloading && Number(event.downloadBytes) > 0) {
-      next.download = { loaded: Number(event.downloadedBytes) || 0, total: Number(event.downloadBytes) };
+    // The model a download is fetching, in bytes across the whole download,
+    // and the label of the model it belongs to (the engine's catalog name).
+    if (event.downloading) {
+      next.download = {
+        loaded: Number(event.downloadedBytes) || 0,
+        total: Number(event.downloadBytes) || 0,
+        label: String(event.downloadLabel || ""),
+      };
     }
     // Time the separation so a slow device can be offered Lite. Once
     // it's slow it stays slow for the run, so the offer doesn't flicker.
@@ -520,10 +558,27 @@ export function runAfterEvent(run, event) {
       next.separationClock = nextSeparationClock(run.separationClock, event);
       if (!run.slowSeparation && separationIsSlow(next.separationClock)) next.slowSeparation = true;
     }
+    // Gone once no step is waiting on one (other steps' events come in
+    // while a download runs alongside them).
+    if (!Object.values(next.stages).some((info) => info?.downloading)) next.download = null;
     return next;
+  }
+  // The download shown on a step ended: the step goes back to what it was.
+  if (event.type === "download_done") {
+    const info = run.stages?.[event.stage];
+    if (!info?.downloading) return run;
+    const stages = { ...run.stages };
+    if (info.beforeDownload) stages[event.stage] = info.beforeDownload;
+    else delete stages[event.stage];
+    return { ...run, stages, download: null };
   }
   if (event.type === "partial_chart") {
     return { ...run, live: mergePartialChartEvent(run.live, event) };
+  }
+  // Beat-diffusion models stream every step for the live board. The queue
+  // keeps one event per kind, so a watched run doesn't replay them.
+  if (event.type === "beat_diffusion") {
+    return run.writer ? { ...run, score: mergeScoreEvent(run.score, event) } : run;
   }
   if (event.type === "analysis_audio") {
     // The engine cached the run's analysis audio (padded when the run uses
@@ -542,7 +597,10 @@ export function runAfterEvent(run, event) {
     // The ONNX session loader latched a failed GPU EP (webgpu/cuda)
     // to CPU for the rest of this run. Surface it once on the run so the
     // progress panel can show a quiet inline notice.
-    return run.runtimeFallback ? run : { ...run, runtimeFallback: { from: event.from || "", reason: event.reason || "" } };
+    return run.runtimeFallback ? run : {
+      ...run,
+      runtimeFallback: { from: event.from || "", reason: event.reason || "", outOfMemory: Boolean(event.outOfMemory) },
+    };
   }
   if (event.type === "log") {
     const logs = [...run.logs, { stream: event.stream || "stdout", message: event.message || "" }];
@@ -550,7 +608,8 @@ export function runAfterEvent(run, event) {
     // Engine log events carry the stage they belong to; any percent in
     // the line (e.g. a tqdm bar) becomes real in-stage progress, mapped
     // into that stage's own range only — never shown raw.
-    const percent = parseLogPercent(event.message);
+    // A download's own percent isn't the step's.
+    const percent = event.downloading ? null : parseLogPercent(event.message);
     if (percent != null && event.stage) {
       next.stageProgress = { ...(run.stageProgress || {}), [event.stage]: percent };
     }
@@ -570,7 +629,7 @@ export function buildLiveGenerationPreview(live, difficulty, metadata) {
   }
   try {
     const chart = parseChart(chartText);
-    const track = buildPlayableTrack(chart, difficulty);
+    const track = buildPlayablePartTrack(chart, live.instrument || "guitar", difficulty);
     const resolution = Number(chart.song?.resolution) || Number(live.timing?.resolution) || 192;
     const lastNote = track.notes[track.notes.length - 1];
     const durationSec = totalBeats ? track.tempoMap.tickToSeconds(totalBeats * resolution) : lastNote?.endTime || 0;
@@ -610,6 +669,7 @@ function stemDisplayName(stem, stemSetId = "htdemucs") {
   const names = {
     guitar: msg("Guitar stem"),
     other: msg("Guitar / other stem"),
+    piano: msg("Piano stem"),
     drums: msg("Drums stem"),
     bass: msg("Bass stem"),
     vocals: msg("Vocals stem"),
@@ -625,12 +685,7 @@ function stemsDisplayName(stem, stemSetId = "htdemucs") {
   return parts.map((id) => t(rows.find((row) => row.id === id)?.label || id)).join(" + ");
 }
 
-function versionForSave(version) {
-  if (!version) return null;
-  const { track, difficulty, noteCount, ...rest } = version;
-  return rest;
-}
-
+// An imported chart's guitar takes come from the chart and aren't saved.
 function randomSeedValue() {
   return String(Math.floor(1000 + Math.random() * 9999000));
 }
@@ -643,6 +698,17 @@ function defaultTimingDetectorFor(versions, importedSong) {
     : DEFAULT_TIMING_DETECTOR_ID;
 }
 
+// A blank project opens on guitar unless only other instruments are installed
+// (for example, someone who unchecked Guitar in first-run Setup).
+function defaultOpeningPart(generators = []) {
+  if (!generators.length) return "guitar";
+  if (generators.some((generator) => generatorPart(generator) === "guitar" && generator.setup?.ready)) return "guitar";
+  for (const part of ["drums", "bass", "vocals"]) {
+    if (generators.some((generator) => generatorPart(generator) === part && generator.setup?.ready)) return part;
+  }
+  return "guitar";
+}
+
 export default function useGenerateProject({ importedSong, onSaved, onGeneratedSong, onProjectIdentified, visible = true }) {
   const songId = importedSong?.id ?? null;
   const [generationControls, setGenerationControls] = useState(DEFAULT_GENERATION_CONTROLS);
@@ -650,6 +716,11 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   // new for a beat. Cleared on a timer.
   const [justGeneratedId, setJustGeneratedId] = useState("");
   const justGeneratedTimer = useRef(null);
+  const flashJustGenerated = useCallback((id) => {
+    setJustGeneratedId(id);
+    clearTimeout(justGeneratedTimer.current);
+    justGeneratedTimer.current = setTimeout(() => setJustGeneratedId(""), 1700);
+  }, []);
   const [advancedSettingsOpen, setAdvancedSettingsOpen] = useState(false);
   // The take whose settings were last loaded with "Use settings", plus the
   // controls it loaded, so the console can say whether they still match.
@@ -666,11 +737,47 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   // True once the model comes from the project or the user. Until then the
   // workspace follows the default model from Settings as the manifest loads.
   const generatorChosenRef = useRef(Boolean(savedGeneratorChoice(importedSong?.settings?.generation)));
+  // The model picked for each other part (drums, bass, vocals); empty follows
+  // the first that can run. Remembered per person, not per project.
+  const [partPicks, setPartPicks] = useState(() => {
+    const picks = {};
+    for (const part of ["drums", "bass", "vocals"]) {
+      try { picks[part] = localStorage.getItem(partPickKey(part)) || ""; } catch { picks[part] = ""; }
+    }
+    return picks;
+  });
   const [setupStatus, setSetupStatus] = useState(cachedGeneratorState.setupStatus);
   const [engineError, setEngineError] = useState(cachedGeneratorState.engineError);
+  // False until the first model list arrives. A list already loaded (the idle
+  // prefetch, or an earlier song) counts, so a later song doesn't flash the
+  // catalog default while the scan runs.
+  const [modelsResolved, setModelsResolved] = useState(() => lastGeneratorManifest != null);
+  const [seenManifest, setSeenManifest] = useState(lastGeneratorManifest);
+  const applyGeneratorManifest = (manifest) => {
+    lastGeneratorManifest = manifest;
+    const next = generatorStateFromManifest(manifest);
+    setGenerators(next.generators);
+    setGeneratorPreferences(next.preferences);
+    setSetupStatus(next.setupStatus);
+    setEngineError(next.engineError);
+    setGeneratorId((current) => generatorChosenRef.current
+      ? pickGeneratorId(next.generators, current, next.preferences)
+      : defaultGeneratorIdFrom(next.generators, next.preferences));
+  };
+  // The prefetch finishes without rendering. Pick it up on the next render
+  // (opening the song) so the plate never shows the catalog default.
+  if (lastGeneratorManifest && seenManifest !== lastGeneratorManifest) {
+    setSeenManifest(lastGeneratorManifest);
+    applyGeneratorManifest(lastGeneratorManifest);
+    if (!modelsResolved) setModelsResolved(true);
+  }
   const [busyAction, setBusyAction] = useState("");
   const generationInFlightRef = useRef(false);
-  const cpuRetryRef = useRef(null);
+  // A GPU failure's CPU retry, kept with its part: later queued runs don't
+  // take the offer away, and the queue never stops for it. One offer per
+  // part; a new failure of the same part replaces it.
+  const [cpuRetries, setCpuRetries] = useState([]);
+  const takenRetriesRef = useRef(new WeakSet());
   const [statusMsg, setStatusMsg] = useState("");
   // Bumped on each successful library save so the deck button can flash a
   // confirmation. A timestamp (not a bool) lets repeat saves re-trigger it.
@@ -679,6 +786,19 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   // missing library folder, then resumes the save.
   const libraryFolderGate = useLibraryFolderGate();
   const [genRun, setGenRun] = useState(null);
+  const [startingPart, setStartingPart] = useState("");
+  // Parts queued behind the run on screen: "Add to queue" while another part
+  // generates, and they run back to back in the order they were added, one
+  // waiting run per part. Each entry carries the settings (and, for vocals,
+  // the lyrics) as they stood when it was queued; things earlier runs produce
+  // (stems, the song record, the part's slots) are resolved when the run
+  // starts. Memory only: closing the app clears it.
+  const [partQueue, setPartQueue] = useState([]);
+  // Each part's final slots as shown, for a queued run to read when its turn
+  // comes (parts.jsx keeps this current).
+  const partSlotsRef = useRef({});
+  // This project instance's key for the engine-turn hold.
+  const turnKeyRef = useRef(`parts:${Math.random().toString(36).slice(2)}`);
   // Switching a slow run to Fretformer 2 Lite: { phase: "stopping" |
   // "downloading" | "starting" | "failed", percent, error }.
   const [liteSwitch, setLiteSwitch] = useState(null);
@@ -694,12 +814,23 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   // negative chart offset. Skipped when lead-in is 0 AND a source buffer
   // already exists (byte-identical duplicate).
   const [liveAnalysisAudioBuffer, setLiveAnalysisAudioBuffer] = useState(null);
+  // The same run audio as a streamable URL, for long takes that stream instead
+  // of being read whole over IPC.
+  const [liveAnalysisAudioUrl, setLiveAnalysisAudioUrl] = useState(null);
   // Whether the preview area should show the live generation board vs the
   // selected version's chart while a run is in flight. Defaults true at the
   // start of each generate (handleGenerate). Selecting any version in the
   // deck clears it so the user can get back to their existing chart; the live
   // stage's own "Chart" pill does the same.
   const [liveStageFocused, setLiveStageFocused] = useState(false);
+  // Timing the words of a lyrics take (startLyricsAlign): the song map the
+  // stage draws while it runs, the clip being listened to lit, each word's
+  // time landing as a mark.
+  const [lyricsAlignRun, setLyricsAlignRun] = useState(null);
+  // The word-timing job in flight, so Stop can end it from anywhere: the tab
+  // that started it may be gone when the run ends.
+  const lyricsAlignJobRef = useRef(null);
+  const cancelLyricsAlign = () => lyricsAlignJobRef.current?.cancel();
   // Whether the single-take preview is audibly playing right now. A ref, not
   // state: it's only read at generate time to decide whether the live board
   // may take over the stage — starting a generation must not interrupt a
@@ -742,22 +873,52 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   const [editorDraftVersionId, setEditorDraftVersionId] = useState("");
   const [editorDirty, setEditorDirty] = useState(false);
   const [editorSavedAt, setEditorSavedAt] = useState(0);
-  const [editorTool, setEditorTool] = useState("select");
-  const [editorSnap, setEditorSnap] = useState("1/16");
-  const [editorPlayhead, setEditorPlayhead] = useState({ time: 0, duration: 0 });
-  const [editorSeekRequest, setEditorSeekRequest] = useState(null);
-  const [editorPlayRequest, setEditorPlayRequest] = useState(null);
-  const [editorPlaying, setEditorPlaying] = useState(false);
   const editorSavingRef = useRef(false);
+  // The editor save in flight (resolves when it ends), and whether one is
+  // running, so the autosave arms again once it ends.
+  const editorSaveRef = useRef(Promise.resolve());
+  const [editorSaving, setEditorSaving] = useState(false);
+  const editorDirtyRef = useRef(editorDirty);
+  editorDirtyRef.current = editorDirty;
   // Edits made this session whose place in the final chart isn't saved yet.
   const editSlotsUnsavedRef = useRef(new Set());
   const editorRevisionRef = useRef(0);
   editorRevisionRef.current = editorState.revision;
   const [localVersions, setLocalVersions] = useState([]);
+  const unplayableVersionsRef = useRef([]);
   const [finalSlots, setFinalSlots] = useState(() => emptyFinalSlots());
   const [singleVersion, setSingleVersion] = useState("imported");
   const [compareVersionIds, setCompareVersionIds] = useState(["imported"]);
   const [compareSelection, setCompareSelection] = useState([]);
+  // Takes of the song's other parts (drums, bass), so a compare can hold a
+  // guitar take and a drum take side by side.
+  const [partTakes, setPartTakes] = useState([]);
+  // The part on screen (parts.jsx): its model's stems are the ones the
+  // Separation tab and the stage's stem picker show.
+  const [stemPart, setStemPartState] = useState(() => defaultOpeningPart(cachedGeneratorState.generators));
+  const partTouchedRef = useRef(false);
+  const selectStemPart = useCallback((next) => {
+    partTouchedRef.current = true;
+    setStemPartState(next);
+  }, []);
+  useEffect(() => {
+    if (!importedSong && !partTouchedRef.current && generators.length > 0) {
+      setStemPartState(defaultOpeningPart(generators));
+    }
+  }, [generators, importedSong]);
+  // The song whose opening part was picked, so a refresh of the same song
+  // keeps the part that's on.
+  const lastPartSongIdRef = useRef(null);
+  // The song's other parts as saved: { drums: { takes, slots, removed, meta }, bass: ... }.
+  const [songParts, setSongParts] = useState({});
+  // The latest parts and song, for a run that ends later (the lyrics align)
+  // to save against what's on screen then, not what was when it started.
+  const songPartsRef = useRef(songParts);
+  songPartsRef.current = songParts;
+  const songIdRef = useRef(songId);
+  songIdRef.current = songId;
+  // The song's own sections (record.sections), which a part's run can write.
+  const [songSections, setSongSections] = useState(null);
   const [sourceArtifacts, setSourceArtifacts] = useState(() => emptySourceArtifacts());
   // Padded analysis audio for lead-in takes, tagged with the path it was read
   // from so a take never plays another lead-in's audio. Recent files stay in
@@ -768,19 +929,226 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   const [demucsAudition, setDemucsAudition] = useState(null);
   const [demucsAuditionLoadingKey, setDemucsAuditionLoadingKey] = useState("");
   const [demucsAuditionMode, setDemucsAuditionMode] = useState("single");
+  // The stem picked on the highway's stage (heard and drawn on the board), for
+  // the song it was picked on.
+  const [stageStemPick, setStageStemPick] = useState({ songId: null, stem: null });
   // The separation the Separation stage shows (its card is picked in the deck).
   const [demucsViewId, setDemucsViewId] = useState("");
   const pendingAlbumUrlRef = useRef(null);
   const pendingBgUrlRef = useRef(null);
+  // What a save still has to write: the picked cover/background/audio and the
+  // details, as they are now (a run ends minutes after it started).
+  const pendingAlbumFileRef = useRef(null);
+  const pendingBgFileRef = useRef(null);
+  const pendingAudioFileRef = useRef(null);
+  const albumClearedRef = useRef(false);
+  const backgroundRef = useRef(null);
+  // Their writes, one chain each, so two quick changes land in order.
+  const albumSaveChainRef = useRef(Promise.resolve());
+  const bgSaveChainRef = useRef(Promise.resolve());
+  const detailsRef = useRef(details);
+  detailsRef.current = details;
+  const detailsDirtyRef = useRef(false);
+  const detailsSongIdRef = useRef(null);
+  const detailsSaveChainRef = useRef(Promise.resolve());
+  const partSaveTimerRef = useRef(0);
+  // The part changes waiting to be written: the song they were made on, then
+  // the latest of each part.
+  const pendingPartsRef = useRef(null);
+  const partSaveChainRef = useRef(Promise.resolve());
   const demucsAuditionUrlRef = useRef(null);
   const mediaRequestRef = useRef(0);
   const mediaTransactionRef = useRef(false);
   const busy = Boolean(busyAction);
 
+  const setPendingAlbum = (file) => {
+    pendingAlbumFileRef.current = file;
+    setPendingAlbumFile(file);
+  };
+  const setPendingBg = (file) => {
+    pendingBgFileRef.current = file;
+    setPendingBgFile(file);
+  };
+  const setPendingAudio = (file) => {
+    pendingAudioFileRef.current = file;
+    setPendingAudioFile(file);
+  };
+  const markAlbumCleared = (cleared) => {
+    albumClearedRef.current = cleared;
+    setAlbumCleared(cleared);
+  };
+  const setBackgroundMedia = (next) => {
+    backgroundRef.current = next;
+    setBackground(next);
+  };
+
+  // The song the details belong to: the one they were typed on, else a new
+  // project's seeded record. Never the song open now: details typed on a
+  // project that has no record yet belong to that project alone.
+  const detailsTargetSongId = () => detailsSongIdRef.current || pendingSeedSongIdRef.current || null;
+
+  // Errors from a save the user made are reported while its project is still
+  // the open one; a save that lands after another song opened stays quiet.
+  const reportSaveError = (targetSongId, err) => {
+    if ((songIdRef.current || pendingSeedSongIdRef.current) !== targetSongId) return;
+    setStatusMsg(err?.message || t("Save failed"));
+  };
+
+  // Persist cover/background changes on an already-saved project right away,
+  // serialized per channel so a quick clear or swap lands in order.
+  const persistMediaAsset = (chainRef, targetSongId, patch, onDone) => {
+    if (!targetSongId) return Promise.resolve();
+    const next = chainRef.current
+      .catch(() => {})
+      .then(async () => {
+        await updateSongRecord(targetSongId, patch);
+        onDone?.();
+        onSaved?.();
+      })
+      .catch((err) => reportSaveError(targetSongId, err));
+    chainRef.current = next;
+    return next;
+  };
+
+  const buildPendingMediaPatch = ({ includeAudio = true } = {}) => {
+    const blobPatch = {};
+    const assetPatch = {};
+    const audioFile = pendingAudioFileRef.current;
+    if (includeAudio && audioFile) {
+      blobPatch.audio = audioFile;
+      assetPatch.audio = audioFile.name || "song.bin";
+    }
+    const albumFile = pendingAlbumFileRef.current;
+    if (albumFile) {
+      blobPatch.albumArt = albumFile;
+      assetPatch.albumArt = albumFile.name || "album.bin";
+    } else if (albumClearedRef.current) {
+      blobPatch.albumArt = null;
+      assetPatch.albumArt = null;
+    }
+    const bgFile = pendingBgFileRef.current;
+    if (bgFile) {
+      const bgType = isVideoMedia(bgFile) ? "video" : "image";
+      blobPatch.background = { type: bgType, blob: bgFile };
+      assetPatch.background = { type: bgType, file: bgFile.name || "background.bin" };
+    } else if (!backgroundRef.current) {
+      blobPatch.background = null;
+      assetPatch.background = null;
+    }
+    if (!Object.keys(blobPatch).length) return null;
+    return { _blobs: blobPatch, assets: assetPatch };
+  };
+
+  const flushDetails = () => {
+    if (!detailsDirtyRef.current) return detailsSaveChainRef.current;
+    const targetSongId = detailsTargetSongId();
+    if (!targetSongId) return Promise.resolve();
+    const snapshot = {
+      title: detailsRef.current.title,
+      artist: detailsRef.current.artist,
+      album: detailsRef.current.album,
+      year: detailsRef.current.year,
+      genre: detailsRef.current.genre,
+      charter: detailsRef.current.charter,
+    };
+    detailsDirtyRef.current = false;
+    const next = detailsSaveChainRef.current
+      .catch(() => {})
+      .then(async () => {
+        await updateSongRecord(targetSongId, { meta: snapshot });
+        onSaved?.();
+      })
+      .catch((err) => {
+        // Still unsaved: the next flush writes it again.
+        if (detailsTargetSongId() === targetSongId) detailsDirtyRef.current = true;
+        reportSaveError(targetSongId, err);
+      });
+    detailsSaveChainRef.current = next;
+    return next;
+  };
+  const flushDetailsRef = useRef(flushDetails);
+  flushDetailsRef.current = flushDetails;
+
+  // Writes whatever part changes are waiting: the latest of each part, once,
+  // to the song they were changed on.
+  const flushSongParts = () => {
+    clearTimeout(partSaveTimerRef.current);
+    partSaveTimerRef.current = 0;
+    const pending = pendingPartsRef.current;
+    pendingPartsRef.current = null;
+    // A new project has no record yet: its parts go in with its first save.
+    if (!pending?.songId) return partSaveChainRef.current;
+    const targetSongId = pending.songId;
+    const next = partSaveChainRef.current
+      .catch(() => {})
+      .then(async () => {
+        await updateSongRecord(targetSongId, { parts: pending.parts });
+        onSaved?.();
+      })
+      .catch((err) => {
+        const queued = pendingPartsRef.current;
+        // Unsaved: kept for its own song, behind anything newer for it.
+        if (!queued || queued.songId === targetSongId) {
+          pendingPartsRef.current = {
+            songId: targetSongId,
+            parts: { ...pending.parts, ...(queued?.parts || {}) },
+          };
+          if ((songIdRef.current || pendingSeedSongIdRef.current) === targetSongId) {
+            setStatusMsg(err?.message || t("Could not save the take."));
+          }
+          return;
+        }
+        // Its song is no longer open and newer changes hold the slot: those
+        // keep their place, and this one is said rather than lost quietly.
+        setStatusMsg(err?.message || t("Could not save the take."));
+      });
+    partSaveChainRef.current = next;
+    return next;
+  };
+  const flushSongPartsRef = useRef(flushSongParts);
+  flushSongPartsRef.current = flushSongParts;
+
+  useEffect(() => {
+    const unregister = registerPendingSave(() => {
+      void flushSongPartsRef.current();
+      return Promise.all([
+        flushDetailsRef.current(),
+        albumSaveChainRef.current,
+        bgSaveChainRef.current,
+        partSaveChainRef.current,
+      ]);
+    });
+    return () => {
+      unregister();
+      void Promise.all([
+        flushDetailsRef.current(),
+        flushSongPartsRef.current(),
+        albumSaveChainRef.current,
+        bgSaveChainRef.current,
+      ]);
+    };
+  }, []);
+
+  // The editors' changes are written when the tab, the project or the window
+  // goes away, not only when their moment passes.
+  useEffect(() => {
+    if (!visible) void flushSongPartsRef.current();
+  }, [visible]);
+
+  useEffect(() => {
+    if (workTab !== "edit") void flushSongPartsRef.current();
+  }, [workTab]);
+
+  useEffect(() => {
+    if (!detailsDirtyRef.current || !detailsTargetSongId()) return undefined;
+    const timer = setTimeout(() => { void flushDetailsRef.current(); }, 800);
+    return () => clearTimeout(timer);
+  }, [details, songId]);
+
   useEffect(() => {
     if (!visible) {
       previewPlayingRef.current = false;
-      setEditorPlaying(false);
+      void flushDetailsRef.current();
     }
   }, [visible]);
 
@@ -791,33 +1159,32 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       if (!lastGeneratorManifest) {
         listGenerators().then((manifest) => { lastGeneratorManifest ??= manifest; }).catch(() => {});
       }
-      return;
+      return undefined;
     }
     let active = true;
+    if (lastGeneratorManifest) {
+      applyGeneratorManifest(lastGeneratorManifest);
+      setModelsResolved(true);
+    }
     listGenerators()
       .then((manifest) => {
         if (!active) return;
-        lastGeneratorManifest = manifest;
-        const next = generatorStateFromManifest(manifest);
-        setGenerators(next.generators);
-        setGeneratorPreferences(next.preferences);
-        setSetupStatus(next.setupStatus);
-        setEngineError(next.engineError);
-        // Keep a chosen model across manifest reloads; falls back to the
-        // default model when it isn't selectable.
-        setGeneratorId((current) => generatorChosenRef.current
-          ? pickGeneratorId(next.generators, current, next.preferences)
-          : defaultGeneratorIdFrom(next.generators, next.preferences));
+        applyGeneratorManifest(manifest);
       })
       .catch((err) => {
         if (!active) return;
         setGenerators([]);
         setSetupStatus(null);
         setEngineError(err.message || t("Generator engine is unavailable."));
+      })
+      .finally(() => {
+        if (active) setModelsResolved(true);
       });
     return () => {
       active = false;
     };
+    // applyGeneratorManifest closes over the setters and the choice ref.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible]);
 
   useEffect(() => {
@@ -866,29 +1233,42 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
 
   // A take the queue finishes for this open project joins its takes and final
   // chart without touching what's on screen, unless the run was being watched.
+  // The other parts come back as the queue saved them (their takes, slots and
+  // lyrics), so a later save here doesn't drop what the queue added.
   useEffect(() => {
     if (!songId) return undefined;
-    return subscribeGenerationEvents(async (event) => {
-      if (event?.type !== "project_saved" || event.projectId !== songId || !queueSongRunning()) return;
-      const watched = watchedJobRef.current === event.jobId;
+    const reload = async (jobId = "") => {
+      const watched = Boolean(jobId) && watchedJobRef.current === jobId;
       try {
+        // Part changes still waiting are in the record before it's read back.
+        await flushSongPartsRef.current();
         const record = await getSongRecord(songId);
         if (!record) return;
-        const versions = playableVersionsFromRecord(record);
+        const { playable: versions, unplayable } = readVersionsFromRecord(record);
+        unplayableVersionsRef.current = unplayable;
         setLocalVersions((current) => [...current, ...versions.filter((version) => !current.some((item) => item.id === version.id))]);
         setFinalSlots(finalSlotsFromRecord(record, versions));
         setSourceArtifacts(normalizeSourceArtifactsState(record.sourceArtifacts));
+        setSongParts(record.parts || {});
         const newest = versions.filter((version) => version.source === "generated").at(-1);
         if (newest && watched) {
           if (!previewPlayingRef.current && previewModeRef.current !== "compare") setSingleVersion(newest.id);
-          setJustGeneratedId(newest.id);
-          if (justGeneratedTimer.current) clearTimeout(justGeneratedTimer.current);
-          justGeneratedTimer.current = setTimeout(() => setJustGeneratedId(""), 1700);
+          flashJustGenerated(newest.id);
         }
       } catch (error) {
         console.warn("[generation] Could not add the queue's take:", error);
       }
+    };
+    const offEvents = subscribeGenerationEvents((event) => {
+      if (event?.type === "project_saved" && event.projectId === songId && queueSongRunning()) reload(event.jobId);
     });
+    const offRecords = subscribeQueueRecords((id) => {
+      if (id === songId) reload();
+    });
+    return () => {
+      offEvents();
+      offRecords();
+    };
   }, [songId]);
 
   // While the queue charts this project, the page shows that run as its own:
@@ -898,6 +1278,10 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   useEffect(() => {
     if (watchedJobId) {
       if (genRun?.jobId === watchedJobId) return;
+      // The song's own runs (a project run or a queued part) keep the stage
+      // until they're done; a Library queue run for this song waits for them.
+      const ownRun = genRun && !genRun.watching && !genRun.finishedAt;
+      if (ownRun || partQueue.length || generationInFlightRef.current) return;
       if (busyAction && !watchedJobRef.current) return;
       const job = queueJobFor(songId);
       if (!job) return;
@@ -905,6 +1289,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       setGenRun(job.events.reduce(runAfterEvent, {
         songId,
         jobId: job.jobId,
+        part: job.part || "guitar",
         watching: true,
         startedAt: job.startedAt,
         finishedAt: 0,
@@ -918,6 +1303,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
         runtimeFallback: null,
         hardwareMode: job.hardwareMode === "cpu" ? "cpu" : "auto",
         generatorId: job.generatorId,
+        modelLabel: job.generatorLabel || "",
         difficulty: job.difficulty,
         leadInSilenceMs: 0,
         leadInSeconds: 0,
@@ -949,7 +1335,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
           error: ended?.status === "failed" ? ended.error : "",
         }
       : run));
-  }, [watchedJobId, songId, genRun?.jobId, busyAction]);
+  }, [watchedJobId, songId, genRun?.jobId, busyAction, partQueue]);
 
   // Drop a stale progress report when the user moves to a different song.
   // The run's songId is updated when a fresh generation saves a new record,
@@ -960,26 +1346,40 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   }, [songId]);
 
   useEffect(() => {
+    const nextSongId = importedSong?.id || null;
+    // Part changes still waiting belong to the song leaving: they're written
+    // to it here, before anything on this song is read or shown.
+    const pendingParts = pendingPartsRef.current;
+    void flushSongPartsRef.current();
+    // The same song reloaded (its record saved by a run, or by another
+    // window) keeps the details typed since: they're saved and left on
+    // screen. A different song, or none, takes what its record has.
+    const keepTypedDetails = Boolean(nextSongId)
+      && detailsDirtyRef.current
+      && detailsSongIdRef.current === nextSongId;
+    if (detailsDirtyRef.current) void flushDetailsRef.current();
+    if (!keepTypedDetails) {
+      detailsDirtyRef.current = false;
+      detailsSongIdRef.current = nextSongId;
+    }
     pendingSeedSongIdRef.current = null;
     mediaRequestRef.current += 1;
     setLiveAnalysisAudioBuffer(null);
+    setLiveAnalysisAudioUrl(null);
     setLiveStageFocused(false);
     setPreviewAudioError("");
     setJustGeneratedId("");
-    if (justGeneratedTimer.current) {
-      clearTimeout(justGeneratedTimer.current);
-      justGeneratedTimer.current = null;
-    }
+    clearTimeout(justGeneratedTimer.current);
     if (!importedSong) {
       revokeObjectUrlRef(pendingAlbumUrlRef);
       revokeObjectUrlRef(pendingBgUrlRef);
       setDetails(EMPTY_DETAILS);
-      setPendingAudioFile(null);
-      setPendingAlbumFile(null);
-      setAlbumCleared(false);
+      setPendingAudio(null);
+      setPendingAlbum(null);
+      markAlbumCleared(false);
       setPendingAlbumUrl(null);
-      setBackground(null);
-      setPendingBgFile(null);
+      setBackgroundMedia(null);
+      setPendingBg(null);
       setPendingBgFromAudio(false);
       setGenerationControls(DEFAULT_GENERATION_CONTROLS);
       setAdvancedSettingsOpen(false);
@@ -989,54 +1389,70 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       resetEditorSession();
       setWorkTab("generate");
       setPreviewMode("single");
+      unplayableVersionsRef.current = [];
       setLocalVersions([]);
       setFinalSlots(emptyFinalSlots());
       setSingleVersion("imported");
       setCompareVersionIds(["imported"]);
       setCompareSelection([]);
       setSourceArtifacts(emptySourceArtifacts());
+      setSongParts({});
       setPreviewAudio(EMPTY_PREVIEW_AUDIO);
       previewAudioCacheRef.current.clear();
       revokeObjectUrlRef(demucsAuditionUrlRef);
       setDemucsAudition(null);
       setDemucsAuditionLoadingKey("");
       setDemucsAuditionMode("single");
+      // A blank project opens on guitar, or whichever part is installed when
+      // guitar isn't ready yet.
+      lastPartSongIdRef.current = null;
+      partTouchedRef.current = false;
+      setStemPartState(defaultOpeningPart(generators));
       return;
     }
     revokeObjectUrlRef(pendingAlbumUrlRef);
     revokeObjectUrlRef(pendingBgUrlRef);
     const m = importedSong.meta || {};
-    setDetails({
-      title: m.title || "",
-      artist: m.artist || "",
-      album: m.album || "",
-      year: m.year || "",
-      genre: m.genre || "",
-      charter: importedSong.source === "generated" ? "Autochart" : m.charter || "",
-    });
-    setBackground(importedSong.background || null);
-    setPendingAudioFile(null);
-    setPendingAlbumFile(null);
-    setAlbumCleared(false);
+    if (!keepTypedDetails) {
+      setDetails({
+        title: m.title || "",
+        artist: m.artist || "",
+        album: m.album || "",
+        year: m.year || "",
+        genre: m.genre || "",
+        charter: importedSong.source === "generated" ? "Autochart" : m.charter || "",
+      });
+    }
+    setBackgroundMedia(importedSong.background || null);
+    setPendingAudio(null);
+    setPendingAlbum(null);
+    markAlbumCleared(false);
     setPendingAlbumUrl(null);
     setPendingBgFromAudio(false);
     const versions = importedSong.versions || [];
+    unplayableVersionsRef.current = importedSong.unplayableVersions || [];
     // Reopen a project on the model it last generated with (when installed).
     const savedGeneratorId = savedGeneratorChoice(importedSong.settings?.generation);
     generatorChosenRef.current = Boolean(savedGeneratorId);
     setGeneratorId(savedGeneratorId || defaultGeneratorIdFrom(generators, generatorPreferences));
+    const savedGenerator = generators.find((item) => item.id === savedGeneratorId) || null;
     setGenerationControls(
       controlsFromSavedGeneration(
         importedSong.settings?.generation,
         m.difficulty || importedSong.settings?.difficulty || "expert",
-        { fallbackTimingDetector: defaultTimingDetectorFor(versions, importedSong) }
+        { fallbackTimingDetector: defaultTimingDetectorFor(versions, importedSong), generator: savedGenerator }
       )
     );
     setAdvancedSettingsOpen(false);
     setReusedFrom(null);
-    setPendingBgFile(null);
+    setPendingBg(null);
     setStatusMsg("");
-    const importedVersion = versions.find((v) => v.source === "imported-chart") || versions[0];
+    // The imported chart shows as its guitar takes: the one for the song's
+    // difficulty, else its hardest.
+    const importedTakes = versions.filter(isImportedGuitarTake);
+    const importedVersion = importedTakes.find((v) => v.settings?.difficulty === m.difficulty)
+      || importedTakes[importedTakes.length - 1]
+      || versions.find((v) => v.source === "imported-chart") || versions[0];
     const activeVersion = versions.find((v) => v.id === importedSong.activeVersionId);
     const generatedVersion =
       activeVersion?.source === "generated" && activeVersion.status !== "draft"
@@ -1045,12 +1461,27 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     setLocalVersions(versions);
     setFinalSlots(finalSlotsFromRecord(importedSong, versions));
     setSourceArtifacts(normalizeSourceArtifactsState(importedSong.sourceArtifacts));
+    // This song's own part changes were written after its record was read:
+    // the screen keeps them over what the record holds, and the takes the
+    // record brought back that they don't list stay (shared/takeMerge.js).
+    setSongParts(pendingParts?.songId === nextSongId
+      ? withStoredParts(pendingParts.parts, importedSong.parts)
+      : importedSong.parts || {});
+    setSongSections(importedSong.sections || null);
     setSingleVersion(importedSong.activeVersionId || importedVersion?.id || "imported");
     setCompareVersionIds(initialCompareVersionIds(versions, importedVersion, generatedVersion));
     setCompareSelection([]);
     setDeckTab("takes");
     resetEditorSession();
     setWorkTab("generate");
+    // Each song opens on guitar. A song whose guitar holds nothing — its
+    // drums, bass or vocals brought it in — opens on the first part that has
+    // a take. A same-song refresh keeps the part that's on. The part is set
+    // from the song, not read back, so this effect doesn't depend on it.
+    if (lastPartSongIdRef.current !== importedSong.id) {
+      lastPartSongIdRef.current = importedSong.id;
+      setStemPartState(openingPartFor(versions, importedSong.parts));
+    }
     revokeObjectUrlRef(demucsAuditionUrlRef);
     setDemucsAudition(null);
     setDemucsAuditionLoadingKey("");
@@ -1067,8 +1498,16 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     };
   }, []);
 
-  const setField = (key) => (e) =>
-    setDetails((d) => ({ ...d, [key]: e.target.value }));
+  const setField = (key) => (e) => {
+    const value = e.target.value;
+    detailsDirtyRef.current = true;
+    detailsSongIdRef.current = songId || pendingSeedSongIdRef.current || null;
+    setDetails((d) => {
+      const next = { ...d, [key]: value };
+      detailsRef.current = next;
+      return next;
+    });
+  };
 
   // Cover extraction follows video readiness without holding up import,
   // playback, or generation. A source change/unmount discards stale results.
@@ -1083,14 +1522,20 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
         if (!active || !cover || pendingAlbumUrlRef.current) return;
         const coverUrl = URL.createObjectURL(cover);
         pendingAlbumUrlRef.current = coverUrl;
-        setPendingAlbumFile(cover);
+        setPendingAlbum(cover);
         setPendingAlbumUrl(coverUrl);
         // Generation may have already saved the source while video was being
         // prepared. Patch only the cover so its take/settings remain current.
         const projectId = songId || pendingSeedSongIdRef.current;
         if (projectId) {
-          await updateSongRecord(projectId, { _blobs: { albumArt: cover } });
-          if (active) onSaved?.();
+          await persistMediaAsset(
+            albumSaveChainRef,
+            projectId,
+            { _blobs: { albumArt: cover } },
+            () => {
+              if (pendingAlbumFileRef.current === cover) setPendingAlbum(null);
+            }
+          );
         }
       } catch {
         // The highway reports preview errors; a missing cover cannot block audio.
@@ -1107,9 +1552,23 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     const url = URL.createObjectURL(f);
     revokeObjectUrlRef(pendingBgUrlRef);
     pendingBgUrlRef.current = url;
-    setPendingBgFile(f);
+    setPendingBg(f);
     setPendingBgFromAudio(false);
-    setBackground({ type, url, file: f });
+    setBackgroundMedia({ type, url, file: f });
+    const projectId = songId || pendingSeedSongIdRef.current;
+    if (projectId) {
+      persistMediaAsset(
+        bgSaveChainRef,
+        projectId,
+        {
+          _blobs: { background: { type, blob: f } },
+          assets: { background: { type, file: f.name || "background.bin" } },
+        },
+        () => {
+          if (pendingBgFileRef.current === f) setPendingBg(null);
+        }
+      );
+    }
   };
 
   // A cover picked for the song; saved with the project, like its details.
@@ -1128,26 +1587,54 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     revokeObjectUrlRef(pendingAlbumUrlRef);
     const url = URL.createObjectURL(f);
     pendingAlbumUrlRef.current = url;
-    setPendingAlbumFile(f);
+    setPendingAlbum(f);
     setPendingAlbumUrl(url);
-    setAlbumCleared(false);
+    markAlbumCleared(false);
+    const projectId = songId || pendingSeedSongIdRef.current;
+    if (projectId) {
+      persistMediaAsset(
+        albumSaveChainRef,
+        projectId,
+        {
+          _blobs: { albumArt: f },
+          assets: { albumArt: f.name || "album.bin" },
+        },
+        () => {
+          if (pendingAlbumFileRef.current === f) setPendingAlbum(null);
+        }
+      );
+    }
   };
 
   // Back to the generated cover.
   const clearAlbumArt = () => {
     if (busy) return;
     revokeObjectUrlRef(pendingAlbumUrlRef);
-    setPendingAlbumFile(null);
+    setPendingAlbum(null);
     setPendingAlbumUrl(null);
-    setAlbumCleared(true);
+    markAlbumCleared(true);
+    const projectId = songId || pendingSeedSongIdRef.current;
+    if (projectId) {
+      persistMediaAsset(albumSaveChainRef, projectId, {
+        _blobs: { albumArt: null },
+        assets: { albumArt: null },
+      });
+    }
   };
 
   const clearBackground = () => {
     if (busy) return;
     revokeObjectUrlRef(pendingBgUrlRef);
-    setPendingBgFile(null);
+    setPendingBg(null);
     setPendingBgFromAudio(false);
-    setBackground(null);
+    setBackgroundMedia(null);
+    const projectId = songId || pendingSeedSongIdRef.current;
+    if (projectId) {
+      persistMediaAsset(bgSaveChainRef, projectId, {
+        _blobs: { background: null },
+        assets: { background: null },
+      });
+    }
   };
 
   const pickAudio = (e) => {
@@ -1173,13 +1660,17 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     const transaction = songId ? beginExclusiveMediaTransaction(mediaTransactionRef) : null;
     if (songId && !transaction) return;
     const request = beginMediaRequest(mediaRequestRef);
+    // New media invalidates what queued runs would have made.
+    setPartQueue([]);
     setStatusMsg(t("Reading media metadata…"));
     if (saveNow) setBusyAction("replacing-source");
     try {
-      const [info, previewBuffer] = await Promise.all([
-        readMediaFileMetadata(f, { skipVideoThumbnail: true }),
-        saveNow ? f.arrayBuffer() : Promise.resolve(null),
-      ]);
+      const info = await readMediaFileMetadata(f, { skipVideoThumbnail: true });
+      // A file that will stream (long or large) is not read into an
+      // ArrayBuffer for preview: once saved, playback goes through its
+      // asset URL instead of a whole-file decode.
+      const streamReplacement = shouldStreamAudio({ size: f.size, durationSeconds: info?.durationSec || 0 });
+      const previewBuffer = saveNow && !streamReplacement ? await f.arrayBuffer() : null;
       if (!request.isCurrent()) return;
 
       if (saveNow) {
@@ -1200,11 +1691,13 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
         return;
       }
 
-      setPendingAudioFile(f);
+      setPendingAudio(f);
       setPreviewAudio(EMPTY_PREVIEW_AUDIO);
       previewAudioCacheRef.current.clear();
       setLiveAnalysisAudioBuffer(null);
+      setLiveAnalysisAudioUrl(null);
       setGenRun(null);
+      unplayableVersionsRef.current = [];
       setLocalVersions([]);
       setFinalSlots(emptyFinalSlots());
       setSingleVersion("imported");
@@ -1222,12 +1715,12 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       if (info.albumBlob) {
         const albumUrl = URL.createObjectURL(info.albumBlob);
         pendingAlbumUrlRef.current = albumUrl;
-        setPendingAlbumFile(info.albumBlob);
-        setAlbumCleared(false);
+        setPendingAlbum(info.albumBlob);
+        markAlbumCleared(false);
         setPendingAlbumUrl(albumUrl);
       } else {
-        setPendingAlbumFile(null);
-        setAlbumCleared(false);
+        setPendingAlbum(null);
+        markAlbumCleared(false);
         setPendingAlbumUrl(null);
       }
 
@@ -1235,14 +1728,14 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
         revokeObjectUrlRef(pendingBgUrlRef);
         const url = URL.createObjectURL(f);
         pendingBgUrlRef.current = url;
-        setPendingBgFile(f);
+        setPendingBg(f);
         setPendingBgFromAudio(true);
-        setBackground({ type: "video", url, file: f });
+        setBackgroundMedia({ type: "video", url, file: f });
       } else {
         revokeObjectUrlRef(pendingBgUrlRef);
-        setPendingBgFile(null);
+        setPendingBg(null);
         setPendingBgFromAudio(false);
-        setBackground(null);
+        setBackgroundMedia(null);
       }
       setDetails({
         title: info.meta.title || fileBaseName(f.name),
@@ -1277,28 +1770,81 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
 
   const refreshImportedSong = async (preferredVersionId = null) => {
     if (!songId) return null;
+    // A part change still waiting for its moment is in the record before it's
+    // read back, or the read would put the screen's older copy back.
+    await flushSongPartsRef.current();
     const savedRecord = await getSongRecord(songId);
     if (!savedRecord) return null;
-    setLocalVersions(playableVersionsFromRecord(savedRecord));
+    const { playable, unplayable } = readVersionsFromRecord(savedRecord);
+    unplayableVersionsRef.current = unplayable;
+    setLocalVersions(playable);
+    setSongParts(savedRecord.parts || {});
     if (preferredVersionId) setSingleVersion(preferredVersionId);
     return savedRecord;
   };
 
-  const buildRunSettings = (activeId = null) => {
-    const selectedRunGenerator = effectiveGenerator(generators, generatorId, generatorPreferences);
+  // Saves one of the song's other parts (its takes, slots, names): on screen
+  // now, written a moment after the last change (flushSongParts).
+  const saveSongPart = useCallback((partId, next) => {
+    songPartsRef.current = { ...songPartsRef.current, [partId]: next };
+    setSongParts((current) => ({ ...current, [partId]: next }));
+    if (!songId) return;
+    // A change waiting for another song is written to it before this one
+    // starts waiting, so no part is ever saved onto a song it isn't from.
+    if (pendingPartsRef.current && pendingPartsRef.current.songId !== songId) {
+      void flushSongPartsRef.current();
+    }
+    pendingPartsRef.current = {
+      songId,
+      parts: { ...(pendingPartsRef.current?.parts || {}), [partId]: next },
+    };
+    clearTimeout(partSaveTimerRef.current);
+    partSaveTimerRef.current = setTimeout(() => { void flushSongPartsRef.current(); }, PART_SAVE_DELAY_MS);
+  }, [songId]);
+
+  // part: which part the run charts ("guitar" for a guitar run). A drums run
+  // samples with the drums preset table, resolved from the shared controls.
+  const buildRunSettings = (activeId = null, runGenerator = null, part = "guitar") => {
+    const selectedRunGenerator = runGenerator || effectiveGenerator(generators, generatorId, generatorPreferences);
+    // A part's model with one difficulty (vocals) makes that one, whatever
+    // the guitar's difficulty is.
+    const partDifficulties = runGenerator ? generatorDifficultyIds(runGenerator) : null;
+    // NPS is the guitar's control: a part run never sends a target, whatever
+    // the guitar's NPS setting says.
+    const runControls = runGenerator ? { ...generationControls, nps: "auto" } : generationControls;
     const generationSettings = buildGenerationSettings({
       generatorId: selectedRunGenerator?.id || generatorId || DEFAULT_GENERATOR_ID,
-      controls: generationControls,
+      controls: partDifficulties?.length === 1 ? { ...runControls, difficulty: partDifficulties[0] } : runControls,
       generator: selectedRunGenerator,
       defaultTimingDetector: projectDefaultTimingDetector,
+      part,
     });
     const sourceTransform = generationSettings.generation.resolved.timingDetector === SOURCE_CHART_TIMING_DETECTOR_ID
       ? sourceTransformFromKey()
       : sourceTransformFromControls(generationControls);
+    // Until the model list arrives the console sits on the catalog default,
+    // and saving it would pin the song to Fretformer 2 on reopen. While the
+    // user hasn't picked a model, a save keeps the project's saved model
+    // fields instead of the stand-in; a project without one names no model.
+    const generation = { ...generationSettings.generation };
+    if (!modelsResolved && !generatorChosenRef.current && !runGenerator) {
+      const savedGeneration = importedSong?.settings?.generation || null;
+      if (savedGeneration?.generatorId) {
+        generation.generatorId = savedGeneration.generatorId;
+        generation.controls = { ...generation.controls };
+        const savedControls = savedGeneration.controls || {};
+        // These follow the model, and the fresh build made them for the stand-in.
+        for (const key of ["knobs", "nps", "drumFlags", "solos", "forceSolo", "guidanceScale"]) {
+          if (savedControls[key] != null) generation.controls[key] = savedControls[key];
+        }
+      } else {
+        delete generation.generatorId;
+      }
+    }
     return {
       difficulty: generationSettings.difficulty,
       generation: {
-        ...generationSettings.generation,
+        ...generation,
         sourceTransform,
         ...(generatorChosenRef.current ? { modelPicked: true } : {}),
       },
@@ -1316,11 +1862,13 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     : DEFAULT_TIMING_DETECTOR_ID;
   const usesSourceChartSync = generationControls.timingDetector === SOURCE_CHART_TIMING_DETECTOR_ID;
   const sourceAudioBuffer = importedSong?.audioBuffer || null;
+  const sourceAudioUrl = importedSong?.audioUrl || null;
+  const sourceAudioDuration = importedSong?.audioDurationSeconds || 0;
   const albumUrl = albumCleared ? null : pendingAlbumUrl || importedSong?.albumUrl || null;
   const sourceAudioFile = pendingAudioFile || importedSong?.audioFile || null;
   const sourceAudioName = pendingAudioFile?.name || importedSong?.audioName || "";
   const sourceAudioMeta = pendingAudioFile
-    ? `${formatBytes(pendingAudioFile.size)}${pendingBgFromAudio ? ` · ${t("video background")}` : ""}`
+    ? `${formatSize(pendingAudioFile.size)}${pendingBgFromAudio ? ` · ${t("video background")}` : ""}`
     : importedSong?.audioName
       ? t("Imported media")
       : "";
@@ -1331,24 +1879,41 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     ...localVersions.filter((version) => version.source === "generated").map(sourceTransformFromVersion),
   ];
   const demucsArtifacts = demucsArtifactsFromSource(normalizedSourceArtifacts, knownSourceTransforms);
-  const compatibleDemucsArtifacts = demucsArtifacts.filter(
-    (artifact) => sourceVariantKeyFromArtifact(artifact) === currentSourceTransform.key
-  );
-  const defaultCurrentDemucsId = defaultDemucsIdForSourceVariant(currentSourceTransform.key);
-  const preferredDemucsId =
-    normalizedSourceArtifacts.demucs.activeBySourceVariant?.[currentSourceTransform.key] ||
-    (currentSourceTransform.key === "lead-in:0" ? normalizedSourceArtifacts.demucs.activeId : "") ||
-    defaultCurrentDemucsId;
+  // The picked separation for a lead-in: the active one for that lead-in that
+  // holds the model's stems, else the default to fill by the next run. A
+  // queued run looks its snapshot's lead-in up here, so it keeps the
+  // separation its recipe was added with.
+  const preferredDemucsIdFor = (key) =>
+    normalizedSourceArtifacts.demucs.activeBySourceVariant?.[key]
+    || (key === "lead-in:0" ? normalizedSourceArtifacts.demucs.activeId : "")
+    || defaultDemucsIdForSourceVariant(key);
+  const demucsArtifactForKey = (key, stemSetId) => separationForLeadIn(
+    demucsArtifacts.filter((artifact) => sourceVariantKeyFromArtifact(artifact) === key),
+    [preferredDemucsIdFor(key), defaultDemucsIdForSourceVariant(key)],
+    stemSetId
+  ) || defaultDemucsArtifact(null, sourceTransformFromKey(key));
   // New charts use this lead-in's separation. Separating again gives the same
   // stems, so one per lead-in is enough; of older duplicates, the picked one
   // wins unless only another holds the selected model's stems.
   const chartStemSetId = generatorStemSetId(effectiveGenerator(generators, generatorId, generatorPreferences));
-  const activeDemucsArtifact = separationForLeadIn(
-    compatibleDemucsArtifacts,
-    [preferredDemucsId, defaultCurrentDemucsId],
-    chartStemSetId
-  ) || defaultDemucsArtifact(null, currentSourceTransform);
+  const activeDemucsArtifact = demucsArtifactForKey(currentSourceTransform.key, chartStemSetId);
   const activeDemucsId = activeDemucsArtifact.id;
+  // The other parts' models (drums, bass) and their separation for this lead-in.
+  const partGenerators = {
+    drums: partGeneratorFrom(generators, "drums", partPicks.drums),
+    bass: partGeneratorFrom(generators, "bass", partPicks.bass),
+    vocals: partGeneratorFrom(generators, "vocals", partPicks.vocals || generatorPreferences.defaultVocalsGeneratorId),
+  };
+  const partGeneratorChoicesFor = (part) => partGeneratorChoices(generators, part);
+  const selectPartGenerator = (part, id) => {
+    if (!partGeneratorChoices(generators, part).some((generator) => generator.id === id)) return;
+    setPartPicks((current) => ({ ...current, [part]: id }));
+    try { localStorage.setItem(partPickKey(part), id); } catch { /* the pick just isn't remembered */ }
+  };
+  const partDemucsArtifactFor = (part) => demucsArtifactForKey(
+    currentSourceTransform.key,
+    generatorStemSetId(partGenerators[part])
+  );
 
   const versionOptions = localVersions.length
     ? localVersions
@@ -1400,36 +1965,69 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       }
     }
     draft[difficulty] = versionId;
-    const nextSlots = cleanFinalSlots(draft, versionOptions);
+    const nextSlots = cleanFinalSlots(draft, versionOptions.filter(isGuitarTake));
     setFinalSlots(nextSlots);
     if (persist) void persistFinalSlots(nextSlots);
   };
 
-  const removeCandidate = async (version) => {
-    if (!songId || !version || version.source === "imported-chart") return;
+  // Saves deck details stored on takes: a name given by hand, a place in the
+  // row. patchById maps take ids to the meta fields to set (null clears one).
+  const updateTakeMeta = async (patchById) => {
+    if (!songId || !localVersions.length) return;
+    const nextVersions = localVersions.map((version) => {
+      const patch = patchById[version.id];
+      if (!patch) return version;
+      const meta = { ...(version.meta || {}) };
+      for (const [key, value] of Object.entries(patch)) {
+        if (value == null) delete meta[key];
+        else meta[key] = value;
+      }
+      return { ...version, meta };
+    });
+    setLocalVersions(nextVersions);
+    try {
+      const saving = await takesWithEditorChart(nextVersions);
+      await updateSongRecord(songId, { versions: versionsForSave(saving, unplayableVersionsRef.current) });
+      onSaved?.();
+    } catch (err) {
+      setStatusMsg(err.message || t("Could not save the take."));
+      await refreshImportedSong();
+    }
+  };
+
+  // Removes one take, or several at once.
+  const removeCandidate = async (versionOrList) => {
+    const removing = [].concat(versionOrList).filter((version) => version && version.source !== "imported-chart");
+    if (!songId || !removing.length) return;
+    const removedIds = new Set(removing.map((version) => version.id));
     setBusyAction("removing");
     setStatusMsg("");
     try {
-      const sourceVersions = versionOptions.filter(
-        (item) => item.id !== version.id && item.id !== FINAL_VERSION_ID
+      const sourceVersions = (await takesWithEditorChart(versionOptions)).filter(
+        (item) => !removedIds.has(item.id) && item.id !== FINAL_VERSION_ID
       );
-      const cleanSlots = slotsAfterRemoval(finalSlots, version, sourceVersions);
+      const cleanSlots = removing.reduce(
+        (slots, version) => slotsAfterRemoval(slots, version, sourceVersions),
+        finalSlots
+      );
       const fallbackVersion =
         sourceVersions.find((item) => item.source === "generated") ||
         sourceVersions.find((item) => item.source === "imported-chart") ||
         sourceVersions[0] ||
         null;
-      const nextActiveId = activeVersionId === version.id || activeVersionId === FINAL_VERSION_ID
+      const nextActiveId = removedIds.has(activeVersionId) || activeVersionId === FINAL_VERSION_ID
         ? fallbackVersion?.id || null
         : activeVersionId;
 
       await updateSongRecord(songId, {
-        versions: sourceVersions.map(versionForSave).filter(Boolean),
+        versions: versionsForSave(sourceVersions, unplayableVersionsRef.current),
+        // The takes this save takes away. The list can't say it by itself: a
+        // take a run saved since this project opened isn't in it, and stays.
+        removedVersions: [...removedIds, FINAL_VERSION_ID],
         arrangements: buildSongFinalArrangementList(cleanSlots, sourceVersions),
-        settings: {
-          ...(importedSong?.settings || {}),
-          activeVersionId: nextActiveId,
-        },
+        // Settings merge key by key on save: send only what changed, so a
+        // run's settings saved since this project opened stay.
+        settings: { activeVersionId: nextActiveId },
         meta: {
           availableDifficulties: FINAL_SLOT_ORDER.filter((difficulty) => cleanSlots[difficulty]),
         },
@@ -1437,20 +2035,22 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       setFinalSlots(cleanSlots);
       setSingleVersion(nextActiveId || fallbackVersion?.id || "imported");
       setCompareVersionIds((ids) =>
-        ids.map((id) => (id === version.id || id === FINAL_VERSION_ID ? fallbackVersion?.id || ids[0] : id))
+        ids.map((id) => (removedIds.has(id) || id === FINAL_VERSION_ID ? fallbackVersion?.id || ids[0] : id))
       );
-      const remainingSelection = compareSelection.filter((id) => id !== version.id);
+      const remainingSelection = compareSelection.filter((id) => !removedIds.has(id));
       setCompareSelection(remainingSelection);
       if (previewMode === "compare" && remainingSelection.length < MIN_COMPARE_CHARTS) {
         setPreviewMode("single");
       }
       await refreshImportedSong(nextActiveId || fallbackVersion?.id || null);
       // Removing the take that is being edited closes the editor cleanly.
-      if (version.id === editorDraftVersionId || version.id === editorSourceVersionId) {
+      if (removedIds.has(editorDraftVersionId) || removedIds.has(editorSourceVersionId)) {
         resetEditorSession();
         setWorkTab("generate");
       }
-      setStatusMsg(t("Removed {take}.", { take: version.name }));
+      setStatusMsg(removing.length === 1
+        ? t("Removed {take}.", { take: removing[0].name })
+        : tn(removing.length, "Removed {count} take.", "Removed {count} takes."));
       onSaved?.();
     } catch (err) {
       setStatusMsg(err.message || t("Could not remove take."));
@@ -1490,49 +2090,29 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     setBusyAction("saving");
     setStatusMsg("");
     try {
+      await Promise.all([bgSaveChainRef.current, albumSaveChainRef.current, detailsSaveChainRef.current]).catch(() => {});
+      // Written below as it is now, whatever was typed while those ran.
+      const typed = detailsRef.current;
+      detailsDirtyRef.current = false;
       const patch = {
         meta: {
-          title: details.title,
-          artist: details.artist,
-          album: details.album,
-          year: details.year,
-          genre: details.genre,
-          charter: details.charter,
+          title: typed.title,
+          artist: typed.artist,
+          album: typed.album,
+          year: typed.year,
+          genre: typed.genre,
+          charter: typed.charter,
         },
         settings: buildRunSettings(saveVersionId),
         arrangements: buildSongFinalArrangementList(),
         sourceArtifacts: normalizedSourceArtifacts,
+        ...(buildPendingMediaPatch({ includeAudio: true }) || {}),
       };
-      const blobPatch = {};
-      const assetPatch = {};
-      if (pendingAudioFile) {
-        blobPatch.audio = pendingAudioFile;
-        assetPatch.audio = pendingAudioFile.name || "song.bin";
-      }
-      if (pendingAlbumFile) {
-        blobPatch.albumArt = pendingAlbumFile;
-        assetPatch.albumArt = pendingAlbumFile.name || "album.bin";
-      } else if (albumCleared) {
-        blobPatch.albumArt = null;
-        assetPatch.albumArt = null;
-      }
-      if (pendingBgFile) {
-        const bgType = isVideoMedia(pendingBgFile) ? "video" : "image";
-        blobPatch.background = { type: bgType, blob: pendingBgFile };
-        assetPatch.background = { type: bgType, file: pendingBgFile.name || "background.bin" };
-      } else if (!background) {
-        blobPatch.background = null;
-        assetPatch.background = null;
-      }
-      if (Object.keys(blobPatch).length) {
-        patch._blobs = blobPatch;
-        patch.assets = assetPatch;
-      }
       await updateSongRecord(songId, patch);
       await refreshImportedSong(saveVersionId);
       // The shown cover stays as picked (the project as opened still has the old one).
-      setPendingAlbumFile(null);
-      setPendingBgFile(null);
+      setPendingAlbum(null);
+      setPendingBg(null);
       setPendingBgFromAudio(false);
       onSaved?.();
       setStatusMsg(t("Project saved."));
@@ -1585,7 +2165,13 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
 
   // `generator` picks the separation model (its stem set); the selected model by
   // default. needStems: separate again if only the mel tables are kept (to play them).
-  const prepareDemucsSeparation = async ({ id = "", name = "", makeActive = true, sourceTransform = null, generator: pickedGenerator = selectedGenerator, needStems = false } = {}) => {
+  const prepareDemucsSeparation = async ({ id = "", name = "", makeActive = true, sourceTransform = null, generator: pickedGenerator = partGenerator, needStems = false } = {}) => {
+    // The model list picks the separation's stem set, so a run started before
+    // it arrives could separate for the wrong model.
+    if (!modelsResolved) {
+      setStatusMsg(t("Checking models…"));
+      return null;
+    }
     // A model that reads only the mix (Lite) separates with the model whose
     // stems it lists.
     const generator = readsStems(pickedGenerator)
@@ -1661,7 +2247,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   // stemSetId says which model's stems to play (defaults to the selected
   // model's). Kept stem files play as they are; otherwise the stem is made
   // from the separation's mel tables, never by separating again.
-  const loadDemucsStem = async (artifact, stem, { activate = false, stemSetId = generatorStemSetId(selectedGenerator) } = {}) => {
+  const loadDemucsStem = async (artifact, stem, { activate = false, stemSetId = generatorStemSetId(partGenerator) } = {}) => {
     if (!artifact) return null;
     const key = demucsAuditionKey(artifact.id, stemSetId, stem);
     setDemucsAuditionLoadingKey(key);
@@ -1673,7 +2259,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       let data;
       let mime;
       if (stemInfo?.path) {
-        data = await readDemucsStem(stemInfo.path);
+        data = await readEngineCacheFile(stemInfo.path);
         mime = stemInfo.mime || (stemInfo.format === "wav" ? "audio/wav" : "audio/flac");
       } else if (tablesPath && sourceAudioBuffer) {
         const transform = artifact.sourceTransform || sourceTransformFromKey(artifact.sourceVariantKey);
@@ -1725,7 +2311,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   // A stem (or "mix", or ids joined with "+") heard live on the Separation
   // stage: StemLivePlayer streams it from the song and the tables, so nothing
   // is loaded here.
-  const listenLive = (artifact, stem, stemSetId = generatorStemSetId(selectedGenerator)) => {
+  const listenLive = (artifact, stem, stemSetId = generatorStemSetId(partGenerator)) => {
     if (!artifact) return;
     const stemName = stem === "mix" ? t("Full song") : stemsDisplayName(stem, stemSetId);
     revokeObjectUrlRef(demucsAuditionUrlRef);
@@ -1740,26 +2326,63 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     });
   };
 
-  const handleGenerate = async ({ hardwareMode, settingsSnapshot, sourceSnapshot } = {}) => {
-    if (generationInFlightRef.current) return;
+  // part "drums", "bass" or "vocals" runs that part's model and saves the take in the
+  // part; partSlots are the part's slots as shown, saved first when the song
+  // has none yet, so a new take doesn't push an imported one out.
+  // lyrics: { text, language } for a vocals model that reads them.
+  // Returns false only when another run is already in flight and this one was
+  // refused. Every other outcome — started, failed, stopped — took the run,
+  // so a queued entry can come off the list once this resolves.
+  const handleGenerate = async ({ hardwareMode, settingsSnapshot, sourceSnapshot, part = "guitar", partSlots = null, lyrics = null } = {}) => {
+    if (generationInFlightRef.current) return false;
+    // The catalog default is only a stand-in until the real list arrives.
+    // A run started in that window would chart with the wrong model.
+    if (!modelsResolved) {
+      setStatusMsg(t("Checking models…"));
+      return true;
+    }
+    const partRun = Boolean(PART_BY_ID[part].ownTakes);
+    const runPartGenerator = partRun ? partGenerators[part] : null;
+    // A queued run keeps the model it was added with, even if the part's menu
+    // changed while it waited.
+    const snapshotGenerator = settingsSnapshot
+      ? generators.find((item) => item.id === settingsSnapshot.generation?.generatorId) || null
+      : null;
+    const runGenerator = snapshotGenerator || (partRun ? runPartGenerator : selectedGenerator);
+    const runGeneratorLabel = snapshotGenerator
+      ? snapshotGenerator.label || part
+      : partRun ? runPartGenerator?.label || part : selectedGeneratorLabel;
+    if (partRun && !runGenerator) {
+      setStatusMsg(t(PART_BY_ID[part].noModelInstalled));
+      return true;
+    }
     const runAudioFile = pendingAudioFile || importedSong?.audioFile || null;
     if (!runAudioFile) {
       setStatusMsg(t("Choose a media file before generating a chart."));
-      return;
+      return true;
     }
-    const generatorSetup = selectedGenerator?.setup;
+    const generatorSetup = runGenerator?.setup;
     if (generatorSetup && !generatorSetup.ready) {
       setStatusMsg(generatorSetup.message || t("Chart generation needs setup before this model can run."));
-      return;
+      return true;
     }
-    if ((activeDemucsArtifact?.engineId || activeDemucsArtifact?.id) !== DEFAULT_DEMUCS_ID && !activeDemucsArtifact?.cache?.workspace) {
+    // A snapshot keeps the recipe it was added with, vocals lyrics included;
+    // without one, the console as it stands. Its lead-in picks the
+    // separation, not whatever the console shows now.
+    let runSettings = settingsSnapshot || withLyrics(buildRunSettings(null, runPartGenerator, part), runPartGenerator, lyrics);
+    const runDemucsArtifact = settingsSnapshot
+      ? demucsArtifactForKey(runSettings.sourceTransform?.key || currentSourceTransform.key, generatorStemSetId(runGenerator))
+      : partRun ? partDemucsArtifactFor(part) : activeDemucsArtifact;
+    if ((runDemucsArtifact?.engineId || runDemucsArtifact?.id) !== DEFAULT_DEMUCS_ID && !runDemucsArtifact?.cache?.workspace) {
       setDeckTab("demucs");
       setStatusMsg(t("Separate the song again, or pick another separation, before generating a chart."));
-      return;
+      return true;
     }
     generationInFlightRef.current = true;
-    cpuRetryRef.current = null;
+    setCpuRetries((current) => current.filter((item) => item.part !== part));
     setGenRun(null);
+    // Until the run has its genRun, this says which part is starting.
+    setStartingPart(partRun ? part : "guitar");
     setBusyAction("generating");
     // Surface the live board only when it doesn't interrupt anything: never
     // yank the stage away from an open compare view or a take that's audibly
@@ -1767,19 +2390,17 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     // and focuses the board on click.
     setLiveStageFocused(previewMode !== "compare" && !previewPlayingRef.current);
     setStatusMsg("");
-    let runSettings;
     let retrySource;
     try {
-      runSettings = settingsSnapshot || buildRunSettings();
       const runUsesSourceChartSync = runSettings.generation.resolved.timingDetector === SOURCE_CHART_TIMING_DETECTOR_ID;
       if (runUsesSourceChartSync && !sourceChartPayload?.text) {
         setStatusMsg(t("Imported chart sync needs the song's notes.chart."));
-        return;
+        return true;
       }
       const runSeed = runSettings.generation.resolved.seed;
       const runTimingDetector = runSettings.generation.controls.timingDetector;
       const runTimingSmoothing = Boolean(runSettings.generation.resolved.timingSmoothing?.enabled);
-      const runDemucsSeparation = activeDemucsArtifact;
+      const runDemucsSeparation = runDemucsArtifact;
       const runSourceTransform = runSettings.sourceTransform;
       const runLeadInSilenceMs = Number(runSourceTransform?.leadInSilenceMs) || 0;
       let runSongId = sourceSnapshot?.songId || songId || pendingSeedSongIdRef.current || null;
@@ -1787,6 +2408,11 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       let runAudioWasPersisted = Boolean(sourceSnapshot?.audioWasPersisted);
       if (!runSongId) {
         const now = Date.now();
+        // The cover and background go in with the project, so they aren't
+        // pending once it's saved.
+        const seededAlbum = pendingAlbumFileRef.current;
+        const seededBg = pendingBgFileRef.current;
+        const typed = detailsRef.current;
         const seedRecord = {
           schemaVersion: 2,
           id: newSongId(),
@@ -1795,39 +2421,44 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
           source: "generated",
           status: "generating",
           meta: {
-            title: details.title || fileBaseName(sourceAudioName || "Generated Song"),
-            artist: details.artist || "Unknown Artist",
-            album: details.album || "",
-            year: details.year || "",
-            genre: details.genre || "",
+            title: typed.title || fileBaseName(sourceAudioName || "Generated Song"),
+            artist: typed.artist || "Unknown Artist",
+            album: typed.album || "",
+            year: typed.year || "",
+            genre: typed.genre || "",
             charter: "Autochart",
             noteCount: 0,
             durationSec: 0,
             availableDifficulties: [],
           },
-          settings: buildRunSettings(),
+          settings: buildRunSettings(null, runPartGenerator, part),
           chart: { text: "" },
           versions: [],
           arrangements: [],
+          // Takes and lyrics made before the song was first saved (a timed
+          // lyrics take) go with it.
+          parts: songPartsRef.current,
           sourceArtifacts: emptySourceArtifacts(),
           assets: {
             audio: "audio.bin",
-            albumArt: pendingAlbumFile ? "album.bin" : null,
-            background: pendingBgFile
-              ? { type: isVideoMedia(pendingBgFile) ? "video" : "image", file: "background.bin" }
+            albumArt: seededAlbum ? "album.bin" : null,
+            background: seededBg
+              ? { type: isVideoMedia(seededBg) ? "video" : "image", file: "background.bin" }
               : null,
           },
           _blobs: {
             audio: runAudioFile,
-            albumArt: pendingAlbumFile || null,
-            background: pendingBgFile
-              ? { type: isVideoMedia(pendingBgFile) ? "video" : "image", blob: pendingBgFile }
+            albumArt: seededAlbum || null,
+            background: seededBg
+              ? { type: isVideoMedia(seededBg) ? "video" : "image", blob: seededBg }
               : null,
           },
         };
         const saved = await saveSongRecord(seedRecord);
         runSongId = saved.id;
         runAudioWasPersisted = true;
+        if (pendingAlbumFileRef.current === seededAlbum) setPendingAlbum(null);
+        if (pendingBgFileRef.current === seededBg) setPendingBg(null);
         if (requiresPathBackedAudio()) {
           runAudioSource = await getStoredAssetSource(saved.id, saved.assets?.audio);
           if (runAudioSource?.kind !== "project-asset") {
@@ -1835,27 +2466,28 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
           }
         }
         pendingSeedSongIdRef.current = runSongId;
+        // Details typed before the project had an id are its own now: the
+        // seed holds them, so only a change made meanwhile is left to save.
+        detailsSongIdRef.current = runSongId;
+        if (detailsDirtyRef.current && detailsRef.current === typed) detailsDirtyRef.current = false;
         onProjectIdentified?.(runSongId);
         onSaved?.();
       }
       if (songId) {
-        const mediaPatch = { meta: { ...details }, _blobs: {}, assets: {} };
-        if (pendingAlbumFile) {
-          mediaPatch._blobs.albumArt = pendingAlbumFile;
-          mediaPatch.assets.albumArt = pendingAlbumFile.name || "album.bin";
-        } else if (albumCleared) {
-          mediaPatch._blobs.albumArt = null;
-          mediaPatch.assets.albumArt = null;
-        }
-        if (pendingBgFile) {
-          const type = isVideoMedia(pendingBgFile) ? "video" : "image";
-          mediaPatch._blobs.background = { type, blob: pendingBgFile };
-          mediaPatch.assets.background = { type, file: pendingBgFile.name || "background.bin" };
-        } else if (!background) {
-          mediaPatch._blobs.background = null;
-          mediaPatch.assets.background = null;
-        }
-        await updateSongRecord(songId, mediaPatch);
+        // Part changes still waiting go in before this save reads the parts.
+        await Promise.all([bgSaveChainRef.current, albumSaveChainRef.current, detailsSaveChainRef.current, flushSongPartsRef.current()]).catch(() => {});
+        const latest = detailsRef.current;
+        detailsDirtyRef.current = false;
+        await updateSongRecord(songId, {
+          meta: { ...latest },
+          ...(buildPendingMediaPatch({ includeAudio: false }) || {}),
+        });
+      }
+      const partOnRecord = songPartsRef.current[part];
+      if (partRun && partSlots && !partOnRecord?.slots) {
+        const savedPart = { ...(partOnRecord || {}), slots: partSlots };
+        setSongParts((current) => ({ ...current, [part]: savedPart }));
+        await updateSongRecord(runSongId, { parts: { [part]: savedPart } });
       }
       const runAudioResolution = ensurePathBackedAudioSource(runAudioFile, runAudioSource);
       runAudioSource = runAudioResolution.source || runAudioSource;
@@ -1874,11 +2506,18 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
         stages: {},
         logs: [],
         live: null,
+        score: null,
+        // Models that write on the live board keep it for the whole run.
+        writer: Boolean(runGenerator?.capabilities?.liveScore),
+        part: partRun ? part : "guitar",
         runtimeFallback: null,
         hardwareMode: hardwareMode === "cpu" ? "cpu" : "auto",
         waitingForQueue: queueSongRunning(),
-        willSeparate: readsStems(selectedGenerator) && !separationIsCached(runDemucsSeparation, selectedGenerator),
+        willSeparate: readsStems(runGenerator) && !separationIsCached(runDemucsSeparation, runGenerator),
         generatorId: runSettings.generation.generatorId,
+        // What a download in the run is for (the browser version fetches
+        // what the model needs on its first run).
+        modelLabel: runGenerator?.label || "",
         difficulty: runSettings.difficulty,
         // Source-transform lead-in, in ms + seconds, used by the live board to
         // align in-flight chart playback against the (usually unpadded) source
@@ -1892,12 +2531,12 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
           genre: details.genre || "",
         },
         summary: [
-          selectedGeneratorLabel,
+          runGeneratorLabel,
           DIFF[runSettings.difficulty]?.name || runSettings.difficulty,
           runTimingDetector === DEFAULT_TIMING_DETECTOR_ID ? null : timingDetectorLabel(runTimingDetector),
           runUsesSourceChartSync ? null : runTimingSmoothing ? "smoothing on" : "smoothing off",
           runSourceTransform.label,
-          readsStems(selectedGenerator) ? runDemucsSeparation?.name || "Default separation" : null,
+          readsStems(runGenerator) ? runDemucsSeparation?.name || "Default separation" : null,
           selectedPreset.name,
           runSeed == null ? "random seed" : `seed ${runSeed}`,
         ].filter(Boolean).join(" · "),
@@ -1911,13 +2550,17 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
         generatorId: runSettings.generation.generatorId,
         difficulty: runSettings.difficulty,
         generation: runSettings.generation,
-        stripSustains: runSettings.generation.resolved.stripSustains,
         demucsSeparation: runDemucsSeparation,
         sourceTransform: runSourceTransform,
         sourceChart: runUsesSourceChartSync ? sourceChartPayload : null,
         metadata: { ...details, charter: "Autochart" },
-        versionName: generationVersionName(selectedGeneratorLabel, runSettings.generation, versionOptions.filter(v => v.source === "generated").length + 1),
-        parentVersionId: selectedSingleVersion?.id || null,
+        versionName: partRun
+          ? generationVersionName(runGeneratorLabel, runSettings.generation, nextTakeNumber(songParts[part]?.takes || []), runGenerator)
+          : generationVersionName(selectedGeneratorLabel, runSettings.generation, nextTakeNumber(versionOptions.filter((v) => v.source === "generated")), selectedGenerator),
+        parentVersionId: partRun ? null : selectedSingleVersion?.id || null,
+        // Where the vocals run's lyrics came from: a count field only.
+        ...(runSettings.lyricsOrigin ? { lyricsOrigin: runSettings.lyricsOrigin } : {}),
+        ...(partRun ? { part, songId: runSongId } : {}),
       });
       if (result.status === "canceled") {
         setStatusMsg(t("Stopped."));
@@ -1928,7 +2571,29 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
         );
         return;
       }
-      if (result.chartText) {
+      if (partRun && result.chartText) {
+        // The engine's side saved the take in the song's part (generateChart).
+        if (!result.savedVersion) throw new Error(t("Drums, bass and vocals takes can only be saved in the desktop app."));
+        // A part change still waiting goes in now, before the record is read
+        // back with this run's take.
+        await flushSongPartsRef.current();
+        const savedRecord = await getSongRecord(runSongId);
+        if (songId) {
+          setSongParts(savedRecord?.parts || {});
+          setSourceArtifacts(normalizeSourceArtifactsState(savedRecord?.sourceArtifacts));
+          // The run may have written the song's sections.
+          setSongSections(savedRecord?.sections || null);
+        } else {
+          const payload = await recordToImported(savedRecord);
+          pendingSeedSongIdRef.current = null;
+          onGeneratedSong?.(payload);
+        }
+        flashJustGenerated(result.savedVersion.id);
+        setStatusMsg(part === "vocals" && !hasVocalNotes(result.savedVersion.vocals)
+          ? t("{take} heard no singing, so it isn't in the final chart.", { take: result.savedVersion.name })
+          : t("Generated {take} as a new take.", { take: result.savedVersion.name }));
+        onSaved?.();
+      } else if (result.chartText) {
         const resultSeparation = result.sourceSeparation || runDemucsSeparation;
         const sourceArtifact = resultSeparation
           ? demucsArtifactFromResult(resultSeparation, {
@@ -1940,7 +2605,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
         const nextSourceArtifacts = sourceArtifact
           ? upsertDemucsArtifact(normalizedSourceArtifacts, sourceArtifact, sourceArtifact.id)
           : normalizedSourceArtifacts;
-        const generatedCount = versionOptions.filter((v) => v.source === "generated").length + 1;
+        const generatedCount = nextTakeNumber(versionOptions.filter((v) => v.source === "generated"));
         const generated = result.savedVersion || createGeneratedVersionFromResult(
           result,
           selectedSingleVersion?.chart?.text ? selectedSingleVersion : null,
@@ -1953,15 +2618,15 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
           generatedCount
         );
         const versionsWithGenerated = [...versionOptions, generated];
-        const currentFinalSlots = cleanFinalSlots(finalSlots, versionOptions);
+        const currentFinalSlots = cleanFinalSlots(finalSlots, versionOptions.filter(isGuitarTake));
         const nextFinalSlots = cleanFinalSlots(
           {
             ...currentFinalSlots,
             [runSettings.difficulty]: currentFinalSlots[runSettings.difficulty] || generated.id,
           },
-          versionsWithGenerated
+          versionsWithGenerated.filter(isGuitarTake)
         );
-        const nextVersions = [...versionOptions.map(versionForSave), generated].filter(Boolean);
+        const nextVersions = [...versionsForSave(versionOptions, unplayableVersionsRef.current), generated].filter(Boolean);
         const patch = {
           versions: nextVersions,
           settings: buildRunSettings(generated.id),
@@ -1977,30 +2642,10 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
             chart: { text: result.chartText },
           }),
         };
-        const blobPatch = {};
-        const assetPatch = {};
-        if (pendingAudioFile && !runAudioWasPersisted) {
-          blobPatch.audio = pendingAudioFile;
-          assetPatch.audio = pendingAudioFile.name || "song.bin";
-        }
-        if (pendingAlbumFile) {
-          blobPatch.albumArt = pendingAlbumFile;
-          assetPatch.albumArt = pendingAlbumFile.name || "album.bin";
-        } else if (albumCleared) {
-          blobPatch.albumArt = null;
-          assetPatch.albumArt = null;
-        }
-        if (pendingBgFile) {
-          const bgType = isVideoMedia(pendingBgFile) ? "video" : "image";
-          blobPatch.background = { type: bgType, blob: pendingBgFile };
-          assetPatch.background = { type: bgType, file: pendingBgFile.name || "background.bin" };
-        } else if (!background) {
-          blobPatch.background = null;
-          assetPatch.background = null;
-        }
-        if (Object.keys(blobPatch).length) {
-          patch._blobs = blobPatch;
-          patch.assets = assetPatch;
+        const pendingMedia = buildPendingMediaPatch({ includeAudio: !runAudioWasPersisted });
+        if (pendingMedia) {
+          patch._blobs = pendingMedia._blobs;
+          patch.assets = pendingMedia.assets;
         }
         if (!result.savedVersion) await updateSongRecord(runSongId, patch);
         const keepListening =
@@ -2010,16 +2655,15 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
         } else {
           const savedRecord = await getSongRecord(runSongId);
           const payload = await recordToImported(savedRecord);
-          setLocalVersions(payload.versions || []);
+          unplayableVersionsRef.current = payload.unplayableVersions || [];
+      setLocalVersions(payload.versions || []);
           setSingleVersion(generated.id);
           pendingSeedSongIdRef.current = null;
           onGeneratedSong?.(payload);
         }
         setSourceArtifacts(nextSourceArtifacts);
         setFinalSlots(nextFinalSlots);
-        setJustGeneratedId(generated.id);
-        if (justGeneratedTimer.current) clearTimeout(justGeneratedTimer.current);
-        justGeneratedTimer.current = setTimeout(() => setJustGeneratedId(""), 1700);
+        flashJustGenerated(generated.id);
         setStatusMsg(t("Generated {take} as a new take.", { take: generated.name }));
         onSaved?.();
       } else {
@@ -2030,10 +2674,26 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       // the console stops saying it will.
       if (generatorSetup?.downloaded === false) refreshGenerators().catch(() => {});
     } catch (err) {
-      // Retain this render's song, media, metadata, and options, even if the
-      // controls change before retry. The retry receives a fresh job ID.
+      // Retain this run's song, media, metadata, and options, even if the
+      // controls change before retry. The retry receives a fresh job ID, and
+      // the offer stays with its part while the queue carries on.
       if (runSettings && retrySource && hardwareMode !== "cpu" && err?.code !== "storage_full") {
-        cpuRetryRef.current = () => handleGenerate({ hardwareMode: "cpu", settingsSnapshot: runSettings, sourceSnapshot: retrySource });
+        setCpuRetries((current) => [
+          ...current.filter((item) => item.part !== part),
+          {
+            part,
+            songId: retrySource.songId,
+            args: { hardwareMode: "cpu", settingsSnapshot: runSettings, sourceSnapshot: retrySource, part, partSlots },
+            run: {
+              finishedAt: 1,
+              ok: false,
+              canceled: false,
+              hardwareMode: hardwareMode === "cpu" ? "cpu" : genRunRef.current?.hardwareMode || "auto",
+              runtimeFallback: genRunRef.current?.runtimeFallback || null,
+              error: err?.message || "",
+            },
+          },
+        ]);
       }
       setStatusMsg(err.message || t("Generation failed"));
       setGenRun((run) =>
@@ -2071,15 +2731,25 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
 
   const ensureFinalVersionSaved = async () => {
     if (!songId) throw new Error(t("Generate or open a saved song before building the final chart."));
+    const latestParts = lastPartSongIdRef.current === importedSong?.id ? songPartsRef.current : importedSong?.parts;
+    const latestFinalSong = importedSong ? { ...importedSong, parts: latestParts || {} } : null;
     const previousFinalVersion = versionOptions.find((version) => version.id === FINAL_VERSION_ID) || null;
     const { slots: cleanSlots, finalVersion, versionsWithFinal } = buildFinalChartVersion({
-      versions: versionOptions,
+      versions: await takesWithEditorChart(versionOptions),
       slots: finalSlots,
       previousVersion: previousFinalVersion,
+      // A song whose guitar holds nothing exports on its parts' slots.
+      partSlotsFilled: exportsWithoutGuitar(latestFinalSong),
+      song: latestFinalSong,
     });
-    const nextVersions = versionsWithFinal.map(versionForSave).filter(Boolean);
+    // This save writes the details itself, so theirs is skipped here; one
+    // typed meanwhile stays pending for its own autosave.
+    const typed = detailsRef.current;
+    detailsDirtyRef.current = false;
+    await flushPendingSaves();
+    const nextVersions = versionsForSave(versionsWithFinal, unplayableVersionsRef.current);
     await updateSongRecord(songId, {
-      ...(!background ? { assets: { background: null }, _blobs: { background: null } } : {}),
+      ...(buildPendingMediaPatch({ includeAudio: true }) || {}),
       versions: nextVersions,
       arrangements: buildSongFinalArrangementList(cleanSlots, versionsWithFinal),
       settings: {
@@ -2087,12 +2757,15 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
         activeArrangementId: FINAL_ARRANGEMENT_ID,
       },
       meta: {
-        ...details,
+        ...typed,
         availableDifficulties: finalVersion.meta.availableDifficulties || [],
         noteCount: finalVersion.meta.noteCount || 0,
         durationSec: finalVersion.meta.durationSec || importedSong?.meta?.durationSec || 0,
       },
     });
+    setPendingAlbum(null);
+    setPendingBg(null);
+    setPendingBgFromAudio(false);
     setFinalSlots(cleanSlots);
     await refreshImportedSong(finalVersion.id);
     onSaved?.();
@@ -2156,11 +2829,18 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   };
 
 
+  // A guitar take in a final slot shows the final chart's star power and
+  // solos (the Expert slot's take's), as the export writes them.
+  const finalPhraseTrackById = useMemo(
+    () => finalPhraseTracks(versionOptions, cleanFinalSlots(finalSlots, versionOptions.filter(isGuitarTake)), "guitar"),
+    [versionOptions, finalSlots]
+  );
   const decoratedVersions = versionOptions.map((v, index) => ({
     ...v,
+    track: finalPhraseTrackById.get(v.id) || v.track,
     badge:
       v.source === "imported-chart"
-        ? "A"
+        ? v.badge || "A"
         : v.id === FINAL_VERSION_ID
           ? "F"
         : v.meta?.edited
@@ -2171,16 +2851,23 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     noteCount: v.noteCount ?? v.meta?.noteCount ?? v.track?.notes?.length ?? 0,
   }));
   const candidateVersions = decoratedVersions.filter((v) => v.id !== FINAL_VERSION_ID);
-  const assignableVersions = candidateVersions.filter((v) => v.chart?.text);
+  const assignableVersions = candidateVersions.filter(isGuitarTake);
   const cleanedFinalSlots = cleanFinalSlots(finalSlots, assignableVersions);
   const finalSlotVersions = buildFinalSlotVersions(cleanedFinalSlots, assignableVersions);
   const finalFilledCount = FINAL_SLOT_ORDER.filter((difficulty) => finalSlotVersions[difficulty]).length;
+  // A song whose guitar difficulties hold nothing can still export: its
+  // drums, bass or vocals fill their slots instead. Slots change in
+  // songParts before the opened record refreshes, so the gate follows the
+  // slots on screen once this song's parts have been loaded.
+  const liveParts = lastPartSongIdRef.current === importedSong?.id ? songParts : importedSong?.parts;
+  const finalSong = importedSong ? { ...importedSong, parts: liveParts || {} } : null;
+  const finalHasParts = exportsWithoutGuitar(finalSong);
   const finalReadyLabel = `${finalFilledCount}/${FINAL_SLOT_ORDER.length}`;
   const finalTimingIssue = finalValidationMessage(finalSlotVersions);
   const selectedSingleVersion =
     decoratedVersions.find((v) => v.id === singleVersion) || decoratedVersions[0];
   const selectedCompareVersions = compareVersionIds
-    .map((id, index) => decoratedVersions.find((v) => v.id === id) || decoratedVersions[index] || decoratedVersions[0])
+    .map((id, index) => decoratedVersions.find((v) => v.id === id) || partTakes.find((v) => v.id === id) || decoratedVersions[index] || decoratedVersions[0])
     .filter(Boolean);
   const compareAudioVersion = selectedCompareVersions.reduce(
     (best, version) =>
@@ -2193,8 +2880,15 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     ? previewAudioVersion?.meta?.analysisAudioPath || ""
     : "";
   const track = selectedSingleVersion?.track || baseTrack;
-  const previewAudioBuffer = previewAudio.path === previewAnalysisAudioPath ? previewAudio.buffer : null;
+  const previewAudioEntry = previewAudio.path === previewAnalysisAudioPath ? previewAudio : null;
+  const previewAudioBuffer = previewAudioEntry?.buffer || null;
+  const previewAudioUrl = previewAudioEntry?.stream ? previewAudioEntry.url : null;
+  const previewAudioDuration = previewAudioEntry?.stream ? previewAudioEntry.duration || 0 : 0;
   const audioBuffer = previewAnalysisAudioPath ? previewAudioBuffer : sourceAudioBuffer;
+  // The streamable URL for whichever audio is mounted: the padded take's cache
+  // URL when a lead-in take is shown, else the source's own asset URL.
+  const audioUrl = previewAnalysisAudioPath ? previewAudioUrl : sourceAudioUrl;
+  const audioDurationHint = previewAnalysisAudioPath ? previewAudioDuration : sourceAudioDuration;
   const activeVideoOffset = previewAnalysisAudioPath ? previewAudioLeadInSeconds : 0;
   // Lead-in seconds baked into whichever audio buffer is currently mounted
   // (0 for the original/unpadded source, >0 when the padded analysis audio is
@@ -2208,6 +2902,9 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   const activeCompareVersionId = selectedCompareVersions[1]?.id || selectedCompareVersions[0]?.id;
   const activeVersionId = previewMode === "single" ? singleVersion : activeCompareVersionId;
   const selectedGenerator = effectiveGenerator(generators, generatorId, generatorPreferences);
+  // The model of the part on screen: its stems, separation and settings.
+  const partGenerator = partGenerators[stemPart] || selectedGenerator;
+  const partDemucsArtifact = partGenerator === selectedGenerator ? activeDemucsArtifact : partDemucsArtifactFor(stemPart);
   const selectableGenerators = selectableGeneratorsFrom(generators, generatorPreferences);
   const generatorForStemSet = (stemSetId) =>
     selectableGenerators.find((generator) => generatorStemSetId(generator) === stemSetId) || null;
@@ -2229,11 +2926,11 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
 
   const liteOfferedFor = liteOffer ? genRun.jobId : "";
   useEffect(() => {
-    if (liteOfferedFor) countUsage("lite_offered");
+    if (liteOfferedFor) count("lite_offered");
   }, [liteOfferedFor]);
 
   const keepSeparating = () => {
-    countUsage("lite_declined");
+    count("lite_declined");
     setGenRun((run) => (run ? { ...run, liteOfferDismissed: true } : run));
     setGeneratorPreferences((current) => ({ ...current, liteOfferDeclined: true }));
     updateAppSettings({ liteOfferDeclined: true }).catch(() => {});
@@ -2245,12 +2942,14 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     const next = generatorStateFromManifest(manifest);
     setGenerators(next.generators);
     setGeneratorPreferences(next.preferences);
+    setSetupStatus(next.setupStatus);
     return next.generators.find((generator) => generator.id === LITE_GENERATOR_ID) || null;
   };
 
   const [installingPacks, setInstallingPacks] = useState(activeModelInstalls);
   const [modelDownloadPercent, setModelDownloadPercent] = useState(null);
-  const [modelDownloadError, setModelDownloadError] = useState("");
+  // A failed download's message, per pack, so each part's download offer shows its own.
+  const [modelDownloadErrors, setModelDownloadErrors] = useState({});
   useEffect(() => subscribeModelInstalls((packIds) => {
     setInstallingPacks(packIds);
     if (!packIds.length) {
@@ -2266,7 +2965,9 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   // when it isn't yet, then runs again with the same settings on Lite.
   const switchToLite = async () => {
     if (liteSwitch && liteSwitch.phase !== "failed") return;
-    countUsage("lite_switched");
+    count("lite_switched");
+    // The rerun is the guitar run, so a queued guitar entry would be stale.
+    setPartQueue((current) => current.filter((item) => item.part !== "guitar"));
     const jobId = genRun && !genRun.finishedAt ? genRun.jobId : "";
     setLiteSwitch({ phase: "stopping" });
     try {
@@ -2304,6 +3005,73 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     void handleGenerate();
   });
 
+  // ----- the parts queue -----
+
+  // The part the active run charts: "guitar" for a guitar run or a Library
+  // queue job, or the part a part run saves into. "" when nothing generates.
+  const runningPart = busyAction === "generating" ? (genRun?.part || startingPart || "guitar") : "";
+  // A part's console locks while its own run is on. Every other part stays
+  // editable, and the non-generation jobs (separating, saving, exporting)
+  // keep locking the whole song.
+  const partLocked = (part) => Boolean(busyAction)
+    && (busyAction !== "generating" || runningPart === part);
+
+  // Puts a part in the queue with its settings as they stand — the run keeps
+  // this recipe whatever the console shows when its turn comes. A vocals
+  // model that reads lyrics carries them too. One waiting run per part.
+  const queuePartRun = (part, lyrics = null) => {
+    if (partQueue.some((item) => item.part === part) || runningPart === part) return;
+    const settings = part === "guitar"
+      ? buildRunSettings()
+      : withLyrics(buildRunSettings(null, partGenerators[part], part), partGenerators[part], lyrics);
+    setPartQueue((current) => current.some((item) => item.part === part)
+      ? current
+      : [...current, { id: crypto.randomUUID(), part, settings, addedAt: Date.now() }]);
+  };
+
+  const removeFromPartQueue = (part) => {
+    setPartQueue((current) => current.filter((item) => item.part !== part));
+  };
+
+  // The part's place in the queue, 1-based, or 0 when it isn't waiting.
+  const partQueuePlace = (part) => {
+    const place = partQueue.findIndex((item) => item.part === part);
+    return place < 0 ? 0 : place + 1;
+  };
+
+  // While parts wait, or one of this song's runs is in flight, the song
+  // holds the engine turn between its runs, so the Library's queue can't
+  // slip a song in while the project count is briefly at zero. The hold
+  // lets go once the queue is empty and nothing of the song's is running,
+  // and with the project.
+  useEffect(() => {
+    if (partQueue.length || generationInFlightRef.current) holdProjectTurn(turnKeyRef.current);
+    else releaseProjectTurn(turnKeyRef.current);
+  }, [partQueue, busyAction]);
+  useEffect(() => () => releaseProjectTurn(turnKeyRef.current), []);
+
+  // The next queued run starts here, from an effect, so it launches with the
+  // current render's handleGenerate: stems an earlier run separated, the song
+  // record a first run created, and the part's slots are read as they stand
+  // now, not as they were when the run was queued. The head comes off the
+  // list as it's taken, so a run that can't start (its model went away, its
+  // lead-in needs separating) drops and the rest carry on; the failure shows
+  // in the status line as it does today.
+  useEffect(() => {
+    if (!partQueue.length || busyAction || (liteSwitch && liteSwitch.phase !== "failed")) return;
+    if (generationInFlightRef.current) return;
+    const head = partQueue[0];
+    setPartQueue((current) => current.filter((item) => item.id !== head.id));
+    void handleGenerate({
+      part: head.part,
+      settingsSnapshot: head.settings,
+      hardwareMode: head.hardwareMode,
+      sourceSnapshot: head.sourceSnapshot || null,
+      partSlots: PART_BY_ID[head.part].ownTakes ? partSlotsRef.current?.[head.part] || null : null,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [partQueue, busyAction, liteSwitch]);
+
   // "Use settings": load a generated take's whole recipe back into the console
   // (model, difficulty, sampling, knobs, structure, timing, lead-in, separation)
   // with its exact seed, so the next run differs only in what gets changed.
@@ -2314,17 +3082,18 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       setStatusMsg(t("This take has no saved generation settings."));
       return;
     }
+    const takeGeneratorId = version.meta?.generatorId || generation.generatorId || "";
+    const takeGenerator = generators.find((item) => item.id === takeGeneratorId) || null;
     const controls = controlsFromSavedGeneration(
       generation,
-      generation.controls?.difficulty || version.settings?.difficulty || version.difficulty || "expert",
-      { fallbackTimingDetector: projectDefaultTimingDetector }
+      generation.controls?.difficulty || version.settings?.difficulty || "expert",
+      { fallbackTimingDetector: projectDefaultTimingDetector, generator: takeGenerator }
     );
     const seed = generation.resolved?.seed;
     if (seed != null) {
       controls.seedMode = "fixed";
       controls.seed = String(seed);
     }
-    const takeGeneratorId = version.meta?.generatorId || generation.generatorId || "";
     const generatorAvailable = selectableGenerators.some((generator) => generator.id === takeGeneratorId);
     if (generatorAvailable) {
       generatorChosenRef.current = true;
@@ -2356,21 +3125,21 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   const selectedGeneratorLabel = selectedGenerator?.label || TRANSCRIBER_MODEL.label;
   const selectedGeneratorSetup = selectedGenerator?.setup || null;
 
-  // The Separation tab: one row per lead-in the selected model has stems for,
+  // The Separation tab: one row per lead-in the shown part's model has stems for,
   // plus the current lead-in's (charts use it; it may not be separated yet).
   const noteTablesGone = (artifact, stemSetId) => {
     const key = tablesKey(artifact, stemSetId);
     if (key) setGoneTables((prev) => (prev.has(key) ? prev : new Set(prev).add(key)));
   };
   const separationLeadIns = (() => {
-    const stemSetId = generatorStemSetId(selectedGenerator);
+    const stemSetId = generatorStemSetId(partGenerator);
     const usable = (artifact) => hasSeparation(artifact, stemSetId) && !goneTables.has(tablesKey(artifact, stemSetId));
     const keys = new Set([currentSourceTransform.key]);
     for (const artifact of demucsArtifacts) {
       if (hasSeparation(artifact, stemSetId)) keys.add(sourceVariantKeyFromArtifact(artifact));
     }
     const takesBy = new Map();
-    for (const version of candidateVersions) {
+    for (const version of stemPart !== "guitar" ? partTakes.filter((take) => take.part === stemPart) : candidateVersions) {
       if (version.source !== "generated") continue;
       const takeGeneratorId = version.meta?.generatorId || version.settings?.generation?.generatorId || "";
       if (generatorStemSetId(generators.find((item) => item.id === takeGeneratorId)) !== stemSetId) continue;
@@ -2381,7 +3150,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       .map((key) => {
         const current = key === currentSourceTransform.key;
         const artifact = current
-          ? activeDemucsArtifact
+          ? partDemucsArtifact
           : separationForLeadIn(
             demucsArtifacts.filter((item) => sourceVariantKeyFromArtifact(item) === key),
             [normalizedSourceArtifacts.demucs.activeBySourceVariant?.[key], defaultDemucsIdForSourceVariant(key)].filter(Boolean),
@@ -2399,45 +3168,57 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       })
       .sort((a, b) => a.transform.leadInSilenceMs - b.transform.leadInSilenceMs);
   })();
-  // The picked model isn't on this computer yet: Generate offers its download.
-  const missingFamily = !isWebApp() && selectedGeneratorSetup && !selectedGeneratorSetup.ready
-    && selectedGeneratorSetup.status !== "unsupported"
-    ? downloadableFamilyFor(selectedGenerator.id)
-    : null;
-  const modelDownload = missingFamily
-    ? {
-        label: missingFamily.label,
-        action: selectedGeneratorSetup.status === "corrupt"
-          ? t("Repair {model}", { model: missingFamily.label })
-          : selectedGeneratorSetup.status === "partial"
-            ? t("Finish downloading {model}", { model: missingFamily.label })
-            : t("Download {model}", { model: missingFamily.label }),
-        message: installingPacks.includes(missingFamily.packId)
-          ? t("{model} is downloading. Generate turns on when it's done.", { model: missingFamily.label })
-          : modelDownloadError || (selectedGeneratorSetup.status === "corrupt"
-            ? t("{model} has a damaged file.", { model: missingFamily.label })
-            : selectedGeneratorSetup.status === "partial"
-              ? t("{model}'s download didn't finish.", { model: missingFamily.label })
-              : t("{model} isn't downloaded yet.", { model: missingFamily.label })),
-        size: selectedGeneratorSetup.status === "missing"
-          ? (() => {
-              const pack = setupStatus?.scan?.packs?.find((item) => item.id === missingFamily.packId);
-              return pack ? generationDownloadSize(pack) : "";
-            })()
-          : "",
-        installing: installingPacks.includes(missingFamily.packId),
-        waiting: installingPacks.length > 0 && !installingPacks.includes(missingFamily.packId),
-        percent: modelDownloadPercent,
-      }
-    : null;
-  const downloadSelectedModel = async () => {
-    setModelDownloadError("");
+  // A part's model isn't on this computer yet: Generate offers its download.
+  // "guitar" is the picked chart model; the other parts use their own picked
+  // generator (a part with no model, like vocals on timed lyrics, has none).
+  const modelDownloadFor = (part = "guitar") => {
+    if (isWebApp()) return null;
+    const gen = part === "guitar" ? selectedGenerator : partGenerators[part];
+    const setup = part === "guitar" ? selectedGeneratorSetup : partGenerators[part]?.setup || null;
+    if (!gen || !setup || setup.ready || setup.status === "unsupported") return null;
+    const model = downloadableModelForGenerator(gen.id);
+    if (!model) return null;
+    const pack = setupStatus?.scan?.packs?.find((item) => item.id === model.packId);
+    const downloadable = pack ? pack.downloadable !== false : false;
+    const remaining = Number(pack?.remainingDownloadBytes ?? pack?.missingBytes ?? 0);
+    return {
+      packId: model.packId,
+      label: modelLabel(model.label),
+      downloadable,
+      action: setup.status === "corrupt"
+        ? t("Repair {model}", { model: modelLabel(model.label) })
+        : setup.status === "partial"
+          ? t("Finish downloading {model}", { model: modelLabel(model.label) })
+          : t("Download {model}", { model: modelLabel(model.label) }),
+      message: installingPacks.includes(model.packId)
+        ? t("{model} is downloading. Generate turns on when it's done.", { model: modelLabel(model.label) })
+        : modelDownloadErrors[model.packId] || (!downloadable
+          ? t("Not available to download yet.")
+          : setup.status === "corrupt"
+            ? t("{model} has a damaged file.", { model: modelLabel(model.label) })
+            : setup.status === "partial"
+              ? t("{model}'s download didn't finish.", { model: modelLabel(model.label) })
+              : t("{model} isn't downloaded yet.", { model: modelLabel(model.label) })),
+      size: (setup.status === "missing" || setup.status === "partial") && pack
+        ? (remaining > 0 ? formatSize(remaining) : generationDownloadSize(pack))
+        : "",
+      installing: installingPacks.includes(model.packId),
+      waiting: installingPacks.length > 0 && !installingPacks.includes(model.packId),
+      percent: installingPacks.includes(model.packId) ? modelDownloadPercent : null,
+    };
+  };
+  const modelDownload = modelDownloadFor("guitar");
+  const downloadModel = async (packId) => {
+    setModelDownloadErrors((current) => (current[packId] ? { ...current, [packId]: "" } : current));
     setModelDownloadPercent(null);
     try {
-      await installAssets(missingFamily.packId);
+      await installAssets(packId);
     } catch (err) {
-      setModelDownloadError(err?.message || t("The download didn't finish."));
+      setModelDownloadErrors((current) => ({ ...current, [packId]: err?.message || t("The download didn't finish.") }));
     }
+  };
+  const downloadSelectedModel = async () => {
+    if (modelDownload?.packId) await downloadModel(modelDownload.packId);
   };
   const liveGeneration = useMemo(
     () => buildLiveGenerationPreview(
@@ -2476,18 +3257,21 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       // Refresh its place in the small most-recently-used cache.
       cache.delete(previewAnalysisAudioPath);
       cache.set(previewAnalysisAudioPath, cached);
-      setPreviewAudio({ path: previewAnalysisAudioPath, buffer: cached });
+      setPreviewAudio({ path: previewAnalysisAudioPath, ...cached });
       return undefined;
     }
-    readEngineCacheFile(previewAnalysisAudioPath)
-      .then((buffer) => {
+    // A long padded take is not read whole over IPC: it streams from a
+    // Range-capable autochart-media://cache/ URL instead (same path-boundary
+    // checks as readDemucsStem). Short takes still read into memory.
+    loadPreviewCacheAudio(previewAnalysisAudioPath)
+      .then((entry) => {
         if (cancelled) return;
-        cache.set(previewAnalysisAudioPath, buffer);
+        cache.set(previewAnalysisAudioPath, entry);
         for (const key of cache.keys()) {
           if (cache.size <= PREVIEW_AUDIO_CACHE_SIZE) break;
           cache.delete(key);
         }
-        setPreviewAudio({ path: previewAnalysisAudioPath, buffer });
+        setPreviewAudio({ path: previewAnalysisAudioPath, ...entry });
       })
       .catch(() => {
         // The cached padded analysis audio is missing or unreadable. Without
@@ -2519,27 +3303,36 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   useEffect(() => {
     const analysisPath = genRun?.analysisAudioPath || "";
     const runNeedsPadded = (Number(genRun?.leadInSilenceMs) || 0) > 0;
-    const needsRunAudio = runNeedsPadded || !sourceAudioBuffer;
+    const needsRunAudio = runNeedsPadded || (!sourceAudioBuffer && !sourceAudioUrl);
     if (!analysisPath || !needsRunAudio || genRun?.finishedAt) {
       setLiveAnalysisAudioBuffer(null);
+      setLiveAnalysisAudioUrl(null);
       return undefined;
     }
     let cancelled = false;
-    readEngineCacheFile(analysisPath)
-      .then((buffer) => {
-        if (!cancelled) setLiveAnalysisAudioBuffer(buffer);
+    loadPreviewCacheAudio(analysisPath)
+      .then((entry) => {
+        if (cancelled) return;
+        if (entry.stream && entry.url) {
+          setLiveAnalysisAudioBuffer(null);
+          setLiveAnalysisAudioUrl({ url: entry.url, duration: entry.duration });
+        } else {
+          setLiveAnalysisAudioUrl(null);
+          setLiveAnalysisAudioBuffer(entry.buffer);
+        }
       })
       .catch(() => {
-        if (!cancelled) setLiveAnalysisAudioBuffer(null);
+        if (!cancelled) {
+          setLiveAnalysisAudioBuffer(null);
+          setLiveAnalysisAudioUrl(null);
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [genRun?.analysisAudioPath, genRun?.leadInSilenceMs, genRun?.finishedAt, sourceAudioBuffer]);
+  }, [genRun?.analysisAudioPath, genRun?.leadInSilenceMs, genRun?.finishedAt, sourceAudioBuffer, sourceAudioUrl]);
 
-  useEffect(() => () => {
-    if (justGeneratedTimer.current) clearTimeout(justGeneratedTimer.current);
-  }, []);
+  useEffect(() => () => clearTimeout(justGeneratedTimer.current), []);
 
   // ----- takes deck orchestration -----
 
@@ -2582,45 +3375,12 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
 
   // ----- editor (non-destructive take editing) -----
 
-  // Action types that mutate the chart and therefore need a draft + dirty flag.
-  const EDITOR_MUTATING = new Set([
-    "moveNotes", "deleteNotes", "addNote", "toggleTap", "toggleForce", "paintNoteFlag", "setSustain",
-    "quantizeSelection", "splitChords", "eraseGesture", "addRange", "updateRange", "deleteRanges", "deleteSelection",
-    "applyRedo", "pickRedoTakes", "undo", "redo",
-  ]);
-
-  const editorChangeCanMutate = (change) => {
-    // Undoing a pick alone leaves the chart as it is: nothing to save.
-    if (change.type === "undo") return editorState.past.at(-1)?.doc !== undefined && editorState.past.at(-1).doc !== editorState.doc;
-    if (change.type === "redo") return editorState.future[0]?.doc !== undefined && editorState.future[0].doc !== editorState.doc;
-    if (change.type === "deleteSelection") {
-      return editorState.selectedNoteIds.length > 0 || editorState.selectedRangeIds.length > 0;
-    }
-    if (change.type === "deleteNotes" || change.type === "toggleTap" || change.type === "toggleForce" || change.type === "paintNoteFlag") {
-      return Boolean(change.ids?.length);
-    }
-    if (change.type === "eraseGesture") return Boolean(change.ids?.length || change.rangeIds?.length || change.sustainCuts?.length || change.rangeCuts?.length);
-    if (change.type === "splitChords") {
-      const ids = new Set(change.ids || []);
-      return Boolean(editorState.doc?.notes.some((note) => ids.has(note.id) && !note.open && note.lanes.length > 1));
-    }
-    if (change.type === "deleteRanges") return Boolean(change.ids?.length);
-    if (change.type === "moveNotes") return Boolean(change.ids?.length && (change.deltaTick || change.deltaLane));
-    if (change.type === "setSustain") return Boolean(change.id);
-    return true;
-  };
-
   function resetEditorSession() {
     dispatchEditor({ type: "replaceDoc", doc: null });
     setEditorSourceVersionId("");
     setEditorDraftVersionId("");
     setEditorDirty(false);
     setEditorSavedAt(0);
-    setEditorTool("select");
-    setEditorPlayhead({ time: 0, duration: 0 });
-    setEditorSeekRequest(null);
-    setEditorPlayRequest(null);
-    setEditorPlaying(false);
   }
 
   const editorVersionOptions = localVersions.length ? localVersions : versionOptions;
@@ -2631,7 +3391,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       setStatusMsg(t("This take has no chart to edit."));
       return;
     }
-    const difficulty = version.settings?.difficulty || version.difficulty || "expert";
+    const difficulty = version.settings?.difficulty || "expert";
     const editingExistingDraft = version.status === "draft" && version.meta?.edited;
     let doc;
     try {
@@ -2646,9 +3406,6 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     setEditorDraftVersionId(editingExistingDraft ? version.id : "");
     setEditorDirty(false);
     setEditorSavedAt(editingExistingDraft ? version.updatedAt || 0 : 0);
-    setEditorTool("select");
-    setEditorPlayhead({ time: 0, duration: doc.durationSec || 0 });
-    setEditorSeekRequest(null);
     setSingleVersion(versionId);
     setPreviewMode("single");
     setStatusMsg("");
@@ -2659,7 +3416,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     const source = editorVersionOptions.find((v) => v.id === editorSourceVersionId);
     if (!source) return "";
     const doc = editorState.doc;
-    const chartText = doc ? writeEditableChart(doc.chartText, doc.difficulty, doc) : source.chart.text;
+    const chartText = doc ? writeEditableChart(doc.chartText, doc) : source.chart.text;
     const draft = makeEditedVersion(source, chartText, nextEditName(source, editorVersionOptions.map((v) => v.name)), doc, editorVersionOptions);
     setLocalVersions((prev) => [...(prev.length ? prev : versionOptions), draft]);
     // The edit takes over its source's place in the final chart; the first
@@ -2673,17 +3430,59 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   };
 
   const applyEditorChange = (change) => {
-    const mutating = EDITOR_MUTATING.has(change.type) && editorChangeCanMutate(change);
+    const mutating = editorChangeMutates(editorState, change);
     if (mutating) ensureEditorDraft();
     dispatchEditor(change);
     if (mutating) setEditorDirty(true);
+    // Undo and redo change the doc but aren't edits of their own.
+    if (mutating && editorSourceVersionId && !NON_EDIT_OPS.has(change.type)) markEditorEditOp();
+  };
+
+  // ----- edit_saved: one count per editing session on a take -----
+  // Keyed on the take the editor opened; the "Edit N" copy that takes over
+  // keeps it. Flushed on opening another take, leaving the editor, and when
+  // the page hides or the app closes.
+  const editorEditKeyRef = useRef("");
+
+  const markEditorEditOp = () => {
+    if (!editorSourceVersionId) return;
+    // The session counts the take it opened: the draft one it resumed, else
+    // the source take (the "Edit N" copy doesn't change that).
+    const openedId = editorDraftVersionId || editorSourceVersionId;
+    const source = editorVersionOptions.find((v) => v.id === openedId)
+      || editorVersionOptions.find((v) => v.id === editorSourceVersionId)
+      || null;
+    editOp(`edit:guitar:${songId || "project"}:${editorSourceVersionId}`, {
+      part: "guitar",
+      difficulty: difficultyKey(editorState.doc?.difficulty || source?.settings?.difficulty),
+      ...guitarTakeCounts(source, editorVersionOptions),
+    });
+    editorEditKeyRef.current = `edit:guitar:${songId || "project"}:${editorSourceVersionId}`;
+  };
+
+  useEffect(() => {
+    const key = editorSourceVersionId ? `edit:guitar:${songId || "project"}:${editorSourceVersionId}` : "";
+    if (editorEditKeyRef.current && editorEditKeyRef.current !== key) {
+      editFlush(editorEditKeyRef.current);
+    }
+    editorEditKeyRef.current = key;
+  }, [editorSourceVersionId, songId]);
+  useEffect(() => () => editFlush(editorEditKeyRef.current), []);
+  useEffect(() => registerPendingSave(() => editFlush(editorEditKeyRef.current)), []);
+
+  // A save that sends the takes first waits for an editor save in flight
+  // (else it would land after it and put back what it saved), and carries the
+  // edit as it stands now, saved or not.
+  const takesWithEditorChart = async (versions) => {
+    await editorSaveRef.current;
+    const doc = editorState.doc;
+    if (!doc || !editorDraftVersionId) return versions;
+    const chartText = writeEditableChart(doc.chartText, doc);
+    return versions.map((v) => (v.id === editorDraftVersionId ? updateEditedVersion(v, chartText, doc) : v));
   };
 
   const undoEditorChange = () => applyEditorChange({ type: "undo" });
   const redoEditorChange = () => applyEditorChange({ type: "redo" });
-  const requestEditorSeek = (seconds) =>
-    setEditorSeekRequest({ seconds: Math.max(0, Number(seconds) || 0), nonce: Date.now() + Math.random() });
-  const requestEditorPlayToggle = () => setEditorPlayRequest({ nonce: Date.now() + Math.random() });
 
   // Edits autosave into the draft take; `quiet` saves skip the busy state and
   // status line so typing in the editor never flickers the rest of the app.
@@ -2691,9 +3490,12 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     const doc = editorState.doc;
     if (!doc || editorSavingRef.current) return false;
     const source = editorVersionOptions.find((v) => v.id === editorSourceVersionId) || null;
-    const chartText = writeEditableChart(doc.chartText, doc.difficulty, doc);
+    const chartText = writeEditableChart(doc.chartText, doc);
     const savedRevision = editorState.revision;
     editorSavingRef.current = true;
+    setEditorSaving(true);
+    let saveEnded;
+    editorSaveRef.current = new Promise((resolve) => { saveEnded = resolve; });
     if (!quiet) {
       setBusyAction("saving-edit");
       setStatusMsg("");
@@ -2714,8 +3516,8 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       const nextSlots = firstSave ? slotsAfterEdit(finalSlots, source, draft, doc.difficulty, nextVersions) : null;
       if (songId) {
         await updateSongRecord(songId, {
-          versions: nextVersions.map(versionForSave).filter(Boolean),
-          settings: { ...(importedSong?.settings || {}), activeVersionId: draftId },
+          versions: versionsForSave(nextVersions, unplayableVersionsRef.current),
+          settings: { activeVersionId: draftId },
           ...(nextSlots
             ? {
               arrangements: buildSongFinalArrangementList(nextSlots, nextVersions),
@@ -2723,7 +3525,17 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
             }
             : {}),
         });
-        await refreshImportedSong();
+        // The draft in the takes becomes what was just saved; the rest of
+        // the list stays as it is now (a rename made meanwhile included). A
+        // draft removed meanwhile stays removed.
+        const songDifficulty = importedSong?.settings?.difficulty;
+        setLocalVersions((current) => {
+          const list = current.length ? current : nextVersions;
+          if (list.some((v) => v.id === draftId)) {
+            return list.map((v) => (v.id === draftId ? playableVersion(updateEditedVersion(v, chartText, doc), songDifficulty) : v));
+          }
+          return existing ? list : [...list, playableVersion(draft, songDifficulty)];
+        });
       } else {
         setLocalVersions(nextVersions);
       }
@@ -2736,7 +3548,10 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       const editedIds = [editorSourceVersionId, editorDraftVersionId, draftId];
       setSingleVersion((current) => (editedIds.includes(current) ? draftId : current));
       // Changes made while this save was in flight stay dirty for the next one.
-      if (editorRevisionRef.current === savedRevision) setEditorDirty(false);
+      if (editorRevisionRef.current === savedRevision) {
+        editorDirtyRef.current = false;
+        setEditorDirty(false);
+      }
       setEditorSavedAt(Date.now());
       if (!quiet) setStatusMsg(t("Edit saved as draft."));
       onSaved?.();
@@ -2747,16 +3562,42 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
       return false;
     } finally {
       editorSavingRef.current = false;
+      setEditorSaving(false);
+      saveEnded();
       if (!quiet) setBusyAction("");
     }
   };
+  const saveEditorDraftRef = useRef(saveEditorDraft);
+  saveEditorDraftRef.current = saveEditorDraft;
+  // Saves an edit still waiting on the autosave, once a save in flight ends.
+  const flushEditorDraft = async () => {
+    await editorSaveRef.current;
+    if (editorDirtyRef.current) await saveEditorDraftRef.current({ quiet: true });
+  };
+  const flushEditorDraftRef = useRef(flushEditorDraft);
+  flushEditorDraftRef.current = flushEditorDraft;
+  // Closing the project (opening another song unmounts it) or the app saves
+  // what's pending. The save carries on after the unmount; its state updates
+  // then do nothing.
+  useEffect(() => {
+    const unregister = registerPendingSave(() => flushEditorDraftRef.current());
+    return () => {
+      unregister();
+      void flushEditorDraftRef.current();
+    };
+  }, []);
 
   useEffect(() => {
-    if (!editorDirty || !editorState.doc || busyAction) return undefined;
-    const timer = setTimeout(() => { void saveEditorDraft({ quiet: true }); }, 1200);
+    if (!visible) void flushEditorDraftRef.current();
+  }, [visible]);
+
+  useEffect(() => {
+    // An edit made while a save runs is armed again once that save ends.
+    if (!editorDirty || !editorState.doc || busyAction || editorSaving) return undefined;
+    // The latest render's save, so it sends the takes as they are by then.
+    const timer = setTimeout(() => { void saveEditorDraftRef.current({ quiet: true }); }, 1200);
     return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editorDirty, editorState.revision, busyAction]);
+  }, [editorDirty, editorState.doc, editorState.revision, busyAction, editorSaving]);
 
   const editorSourceVersion = decoratedVersions.find((v) => v.id === editorSourceVersionId) || null;
   const editorDraftVersion = decoratedVersions.find((v) => v.id === editorDraftVersionId) || null;
@@ -2777,18 +3618,32 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   // Switching tabs keeps the editor session: picks, selections, undo
   // history and the playhead all survive a trip to Generate and back. The
   // session is only replaced when a different take is selected.
-  const openWorkTab = async (tab) => {
+  // `part`: the part being edited. Drums, bass and vocals have editors of
+  // their own, so a song with no guitar take can still open them.
+  const [partTabOpen, setPartTabOpen] = useState(false);
+  const openWorkTab = async (tab, { part = "guitar" } = {}) => {
     if (tab === workTab) return;
-    if (tab === "generate") {
-      setWorkTab("generate");
+    // Generate and the vocals Lyrics tab make takes: no editor session.
+    if (!isEditTab(tab)) {
+      setWorkTab(tab);
+      setPartTabOpen(false);
       if (editorDirty) void saveEditorDraft({ quiet: true });
       return;
     }
-    if (workTab !== "generate") {
+    if (isEditTab(workTab)) {
       setWorkTab(tab);
       return;
     }
-    if (editBlockedReason) return;
+    if (editBlockedReason) {
+      if (part === "guitar" || !hasMedia || busyAction === "generating" || busyAction === "separating") return;
+      setPartTabOpen(true);
+      setAdvancedSettingsOpen(false);
+      setDeckTab("takes");
+      setPreviewMode("single");
+      setLiveStageFocused(false);
+      setWorkTab(tab);
+      return;
+    }
     const editingId = editorDraftVersionId || editorSourceVersionId;
     if (!hasEditorSession || selectedSingleVersion.id !== editingId) {
       if (editorDirty && !(await saveEditorDraft({ quiet: true }))) return;
@@ -2800,7 +3655,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     setLiveStageFocused(false);
     setWorkTab(tab);
   };
-  const activeWorkTab = workTab !== "generate" && hasEditorSession ? workTab : "generate";
+  const activeWorkTab = !isEditTab(workTab) || hasEditorSession || partTabOpen ? workTab : "generate";
 
   const editorPreviewTrack = useMemo(
     () => (editorState.doc ? buildEditorPreviewTrack(editorState.doc) : null),
@@ -2816,36 +3671,62 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
   const sourceFillFamily = FILL_IN_FAMILIES.find((family) =>
     family.generatorId === sourceGeneratorId || family.inpaintGeneratorId === sourceGeneratorId);
   const sourceKey = editorSourceVersion?.id || "";
+  // A model outside the families (Fretformer 3) that can inpaint takes its
+  // own turns: listed once downloaded, and its takes start on it.
+  const sourceInpaintGenerator = generators.find((g) => g.id === sourceGeneratorId && g.capabilities?.inpaint) || null;
+  // Other takes (imported ones, or takes from a non-inpainting model) start on
+  // the catalog default model (Fretformer 3) when it's ready, else Fretformer 2's
+  // Inpaint model when that one is ready, else the catalog default.
+  const catalogId = generatorPreferences.catalogDefaultGeneratorId || CATALOG_DEFAULT_GENERATOR_ID;
+  const catalogInpaint = generators.find((g) => g.id === catalogId && g.capabilities?.inpaint);
+  const defaultInpaintId = catalogInpaint?.setup?.ready
+    ? catalogInpaint.id
+    : generators.find((g) => g.id === DEFAULT_INPAINT_GENERATOR_ID)?.setup?.ready
+      ? DEFAULT_INPAINT_GENERATOR_ID
+      : catalogInpaint?.id || DEFAULT_INPAINT_GENERATOR_ID;
   const inpaintGeneratorId = (inpaintPick.sourceKey === sourceKey && inpaintPick.generatorId)
-    || sourceFillFamily?.inpaintGeneratorId || INPAINT_GENERATOR_ID;
-  const inpaintModels = FILL_IN_FAMILIES.map((family) => {
-    const generator = generators.find((g) => g.id === family.inpaintGeneratorId);
-    return {
-      generatorId: family.inpaintGeneratorId,
-      label: family.label,
-      ready: Boolean(generator?.setup?.ready),
-      message: generator?.setup?.ready ? "" : t("Download {model} in Settings first", { model: family.label }),
-    };
-  });
+    || sourceFillFamily?.inpaintGeneratorId || sourceInpaintGenerator?.id || defaultInpaintId;
+  const inpaintModels = [
+    ...FILL_IN_FAMILIES.map((family) => {
+      const generator = generators.find((g) => g.id === family.inpaintGeneratorId);
+      return {
+        generatorId: family.inpaintGeneratorId,
+        label: family.label,
+        ready: Boolean(generator?.setup?.ready),
+        message: generator?.setup?.ready ? "" : t("Download {model} in Settings first", { model: family.label }),
+      };
+    }),
+    ...generators
+      .filter((generator) => generator.capabilities?.inpaint
+        && generatorPart(generator) === "guitar"
+        && generator.setup?.ready
+        && !FILL_IN_FAMILIES.some((family) => family.inpaintGeneratorId === generator.id))
+      .map((generator) => ({ generatorId: generator.id, label: modelLabel(generator.label), ready: true, message: "" })),
+  ];
   const inpaintModel = inpaintModels.find((model) => model.generatorId === inpaintGeneratorId) || null;
   const inpaintGenerator = generators.find((g) => g.id === inpaintGeneratorId && g.capabilities?.inpaint) || null;
-  // The browser preview has no engine; the edit screen mocks Inpaint there.
-  const inpaintBlockedReason = !canInpaint()
-    ? ""
+  const modelsLoading = !modelsResolved;
+  const inpaintBlockedReason = modelsLoading
+    ? t("Checking models…")
+    : !canInpaint()
+    ? t("Inpaint isn't available in this preview.")
     : !inpaintGenerator || (inpaintGenerator.setup && !inpaintGenerator.setup.ready)
-      ? inpaintModel?.message || t("Download {model} in Settings first", { model: "Fretformer 2" })
+      ? inpaintModel?.message || t("Download {model} in Settings first", { model: modelLabel(inpaintGenerator?.label) || "Fretformer 3" })
       : !(requiresPathBackedAudio() ? importedSong?.audioSource : importedSong?.audioFile)
         ? t("Save the song first")
         : "";
-  const startInpaint = ({ regions, knobs, tries, seed, onProgress }) => {
-    const doc = editorState.doc;
-    const source = editorSourceVersion;
+  // The shared Inpaint runner: any part (guitar, bass, drums) whose model can
+  // redo bars calls this with its own chart text, difficulty, source take and
+  // regions. `onProgress` gets { done, total, try, tries, regions } while
+  // notes stream and { download } / { separating } before they come; the
+  // promise resolves to { regions } with each region's raw tries
+  // ({ noteLines, phraseLines?, seam }) and its chosen index.
+  const startPartInpaint = ({ generatorId, chartText, difficulty, source, regions, knobs = {}, tries = 1, seed, blockedReason = "", onProgress }) => {
     const jobId = crypto.randomUUID();
     let unsubscribe = () => {};
     let canceled = false;
-    const toNotes = (regionsOut) => notesFromNoteLines(regionsOut.flatMap((region) => region.noteLines));
     const promise = (async () => {
-      if (inpaintBlockedReason) throw new Error(inpaintBlockedReason);
+      if (blockedReason) throw new Error(blockedReason);
       unsubscribe = subscribeGenerationEvents((event) => {
         if (event?.jobId !== jobId) return;
         // Before notes come: the browser downloads Inpaint on its first use,
@@ -2859,19 +3740,19 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
           return;
         }
         if (event.type !== "inpaint_progress") return;
-        onProgress?.({ done: event.done, total: event.total, try: event.candidate, tries: event.candidates, notes: toNotes(event.regions || []) });
+        onProgress?.({ done: event.done, total: event.total, try: event.candidate, tries: event.candidates, regions: event.regions || [] });
       });
       const result = await inpaintChart({
         jobId,
-        generatorId: inpaintGeneratorId,
+        generatorId,
         audioSource: importedSong.audioSource,
         audioFile: importedSong.audioFile,
         sourceTransform: source?.provenance?.sourceTransform || null,
         demucsSeparation: source?.provenance?.sourceSeparation || null,
         metadata: { title: details.title, artist: details.artist },
         inpaint: {
-          chartText: writeEditableChart(doc.chartText, doc.difficulty, doc),
-          difficulty: doc.difficulty,
+          chartText,
+          difficulty,
           regions: regions.map(({ startTick, endTick }) => ({ startTick, endTick })),
           knobs,
           tries,
@@ -2879,15 +3760,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
         },
       });
       if (canceled || result.status === "canceled") throw new DOMException("Inpaint canceled", "AbortError");
-      return {
-        areas: result.inpaint.regions.map((region) => ({
-          startTick: region.startTick,
-          endTick: region.endTick,
-          tries: region.tries.map((item) => notesFromNoteLines(item.noteLines)),
-          seams: region.tries.map((item) => item.seam),
-          chosen: region.chosen,
-        })),
-      };
+      return { regions: result.inpaint.regions };
     })()
       .catch((err) => {
         if (err?.name !== "AbortError") setStatusMsg(err.message || t("Inpaint failed."));
@@ -2903,6 +3776,187 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     };
   };
 
+  // The word-timed take lands in the song's vocals part the way the queue's
+  // timed-lyrics take does: appended to its takes, every slot still empty
+  // filled with it, everything else of the part kept. The part is read when
+  // the run ends, so takes made meanwhile are not lost. A run whose song is
+  // no longer open writes to that song's own record and leaves the open one
+  // alone.
+  const saveMatchedLyricsTake = async (take, runSongId) => {
+    const record = runSongId ? await getSongRecord(runSongId) : null;
+    // The song went away while the run was going: the take has nowhere to land.
+    if (runSongId && !record) return;
+    // The open song's parts are ahead of its record while a save is writing.
+    const open = songIdRef.current === runSongId;
+    const saved = (open ? songPartsRef.current?.vocals : null) || record?.parts?.vocals || {};
+    const takes = Array.isArray(saved.takes) ? saved.takes : [];
+    const baseSlots = saved.slots || initialPartSlots(record, "vocals") || {};
+    const next = {
+      ...saved,
+      takes: [...takes, take],
+      slots: Object.fromEntries(FINAL_SLOT_ORDER.map((difficulty) => [difficulty, baseSlots[difficulty] || take.id])),
+    };
+    if (open) {
+      saveSongPart("vocals", next);
+      flashJustGenerated(take.id);
+      return;
+    }
+    // An unsaved project has no record to write; another song is open, so the
+    // run's own song keeps the take in its saved record.
+    if (!runSongId) return;
+    await updateSongRecord(runSongId, { parts: { vocals: next } });
+    onSaved?.();
+  };
+
+  // Word by word: the picked lyrics' timed lines aligned to the vocal
+  // with the vocals model's aligner. onProgress gets { separating: true } or
+  // { done, total } while it runs. When it ends, the hook builds the take
+  // from lines, lang, beatMap and lyricsId, saves it into the song's vocals
+  // part and calls onMade with it. The run outlives the tab that started it;
+  // only cancel (or cancelLyricsAlign) stops it.
+  const startLyricsAlign = ({ lines, lang = "", beatMap = {}, lyricsId = "", onMade, onProgress } = {}) => {
+    const jobId = crypto.randomUUID();
+    const runSongId = songId;
+    const vocalsGenerator = partGenerators.vocals;
+    let unsubscribe = () => {};
+    let canceled = false;
+    let boardUntil = 0;
+    const blocked = modelsLoading
+      ? t("Checking models…")
+      : !canAlignLyrics()
+        ? t("Word timing needs the desktop app.")
+        : !vocalsGenerator || (vocalsGenerator.setup && !vocalsGenerator.setup.ready)
+          ? t("Needs Vocals Small or Large. Get it in Settings.")
+          : "";
+    const promise = (async () => {
+      if (blocked) throw new Error(blocked);
+      // The board's lines: each syllable first where "Line by line" puts it.
+      const boardLines = spreadLines(lines).map(({ start, end, at }, i) => ({
+        start,
+        syllables: lines[i].syllables,
+        spread: at.slice(0, -1).map((share) => start + (end - start) * share),
+      }));
+      setLyricsAlignRun({ jobId, songId: runSongId, map: null, done: 0, total: 0, separating: false, lines: boardLines, found: [], clips: [] });
+      const onRun = (change) => setLyricsAlignRun((run) => (run?.jobId === jobId ? { ...run, ...change(run) } : run));
+      // Stretches done close together still land one after another, so the
+      // board reads left to right.
+      let sweepAt = -Infinity;
+      unsubscribe = subscribeGenerationEvents((event) => {
+        if (event?.jobId !== jobId) return;
+        if (event.type === "stage" || event.type === "song_map") {
+          onRun((run) => ({ map: mergeSongMap(run.map, event), separating: run.separating || (event.type === "stage" && event.stage === "demucs" && event.status === "running") }));
+        }
+        if (event.type === "align_progress" && Array.isArray(event.clip)) {
+          // A stretch starts (lit while it's listened to), or is done: its
+          // lines' syllables glide to where they were found.
+          const now = performance.now();
+          const at = Array.isArray(event.lines) ? Math.max(now, sweepAt + LYRICS_SWEEP_MS) : now;
+          if (Array.isArray(event.lines)) {
+            sweepAt = at;
+            boardUntil = at + LYRICS_BOARD_HOLD_MS;
+          }
+          onRun((run) => {
+            if (!Array.isArray(event.lines)) {
+              return { clips: [...run.clips, { clip: event.clip, at, doneAt: 0 }], done: event.done, total: event.total };
+            }
+            const found = run.found.slice();
+            for (const line of event.lines) {
+              if (line.index >= 0 && line.index < run.lines.length) found[line.index] = { times: line.times, at };
+            }
+            const clips = run.clips.map((item, i) => (i === run.clips.length - 1 && !item.doneAt ? { ...item, doneAt: at } : item));
+            return { clips, found, done: event.done, total: event.total };
+          });
+        }
+        if (event.type === "stage" && event.status === "running") {
+          if (event.stage === "demucs") onProgress?.({ separating: true });
+          else if (event.stage === "transcription" && event.phase === "separating") onProgress?.({ separating: true });
+          return;
+        }
+        if (event.type !== "align_progress") return;
+        onProgress?.({ done: event.done, total: event.total });
+      });
+      const result = await alignLyrics({
+        jobId,
+        generatorId: vocalsGenerator?.id,
+        audioSource: importedSong.audioSource,
+        audioFile: importedSong.audioFile,
+        // The lyrics' times are the song's own: no lead-in.
+        sourceTransform: null,
+        metadata: { title: details.title, artist: details.artist },
+        alignLyrics: { lines },
+      });
+      if (canceled || result.status === "canceled") throw new DOMException("Matching canceled", "AbortError");
+      return result.alignLyrics?.lines || [];
+    })()
+      .then(async (matched) => {
+        // The board stays until the last stretch's words have landed; the run
+        // itself is over.
+        setLyricsAlignRun((run) => (run?.jobId === jobId ? { ...run, settled: true } : run));
+        setTimeout(() => setLyricsAlignRun((run) => (run?.jobId === jobId ? null : run)), Math.max(0, boardUntil - performance.now()));
+        const take = matchedLyricsTake({ lines, matched, lang, beatMap, lyricsId });
+        if (!take) {
+          setStatusMsg(t("The words didn't fit the singing. Try again."));
+          return null;
+        }
+        onMade?.(take);
+        await saveMatchedLyricsTake(take, runSongId);
+        return take;
+      })
+      .catch((err) => {
+        // Stopping is quiet; anything else says why. The run owns its errors,
+        // so nothing is left for the caller to catch.
+        if (err?.name !== "AbortError") setStatusMsg(err.message || t("Timing the words failed. Try again."));
+        setLyricsAlignRun((run) => (run?.jobId === jobId ? null : run));
+      })
+      .finally(() => {
+        unsubscribe();
+        if (lyricsAlignJobRef.current?.jobId === jobId) lyricsAlignJobRef.current = null;
+      });
+    const job = {
+      promise,
+      cancel: () => {
+        canceled = true;
+        void cancelGeneration(jobId);
+      },
+    };
+    lyricsAlignJobRef.current = { jobId, cancel: job.cancel };
+    return job;
+  };
+
+  const startInpaint = ({ regions, knobs, tries, seed, onProgress }) => {
+    const doc = editorState.doc;
+    const source = editorSourceVersion;
+    const toNotes = (regionsOut) => notesFromNoteLines(regionsOut.flatMap((region) => region.noteLines));
+    const job = startPartInpaint({
+      generatorId: inpaintGeneratorId,
+      chartText: writeEditableChart(doc.chartText, doc),
+      difficulty: doc.difficulty,
+      source,
+      regions,
+      knobs,
+      tries,
+      seed,
+      blockedReason: inpaintBlockedReason,
+      onProgress: (progress) => {
+        if (progress && "regions" in progress) {
+          onProgress?.({ done: progress.done, total: progress.total, try: progress.try, tries: progress.tries, notes: toNotes(progress.regions || []) });
+        } else {
+          onProgress?.(progress);
+        }
+      },
+    });
+    const promise = job.promise.then(({ regions: resultRegions }) => ({
+      areas: resultRegions.map((region) => ({
+        startTick: region.startTick,
+        endTick: region.endTick,
+        tries: region.tries.map((item) => notesFromNoteLines(item.noteLines)),
+        seams: region.tries.map((item) => item.seam),
+        chosen: region.chosen,
+      })),
+    }));
+    return { promise, cancel: job.cancel };
+  };
+
   const editor = {
     doc: editorState.doc,
     selectedNoteIds: editorState.selectedNoteIds,
@@ -2911,14 +3965,8 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     revision: editorState.revision,
     canUndo: editorState.past.length > 0,
     canRedo: editorState.future.length > 0,
-    tool: editorTool,
-    snap: editorSnap,
     dirty: editorDirty,
     savedAt: editorSavedAt,
-    playhead: editorPlayhead,
-    seekRequest: editorSeekRequest,
-    playRequest: editorPlayRequest,
-    playing: editorPlaying,
     sourceVersion: editorSourceVersion,
     draftVersion: editorDraftVersion,
     previewTrack: editorPreviewTrack,
@@ -2935,6 +3983,10 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     // song & media
     songId,
     importedSong,
+    startLyricsAlign,
+    lyricsAlignRun,
+    cancelLyricsAlign,
+    songSections,
     hasMedia,
     details,
     setField,
@@ -2957,6 +4009,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     setStatusMsg,
     engineError,
     setupStatus,
+    installingPacks,
     setupBlocking,
     setupMessage,
     unsupportedTarget,
@@ -2964,6 +4017,7 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     targetArch: setupStatus?.arch || "",
     // engine & controls
     generators,
+    modelsLoading,
     generatorId,
     selectedGenerator,
     selectableGenerators,
@@ -2972,6 +4026,8 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     selectedGeneratorSetup,
     selectedGeneratorLabel,
     modelDownload,
+    modelDownloadFor,
+    downloadModel,
     downloadSelectedModel,
     supportedDifficultyIds,
     selectedPreset,
@@ -2997,14 +4053,49 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     liveGeneration,
     liveAnalysisAudioBuffer,
     liveStageFocused,
-    showingLiveStage: busyAction === "generating" && (liveStageFocused || !track),
+    // A run on another part keeps to that part's stage. With no guitar take
+    // to show, a guitar run holds the stage; a drums, bass or vocals run
+    // gives it up when one of that part's takes is picked.
+    showingLiveStage: busyAction === "generating" && (genRun?.part || stemPart) === stemPart && (liveStageFocused || (stemPart === "guitar" && !track)),
     setLiveStageFocused,
     reportPreviewPlaying,
     handleGenerate,
-    canRetryUsingCpu: !busy && genRun?.songId === (songId || pendingSeedSongIdRef.current) && Boolean(cpuRetryRef.current) && canRetryUsingCpu(genRun),
-    handleRetryUsingCpu: () => {
-      if (!busy && canRetryUsingCpu(genRun)) cpuRetryRef.current?.();
+    // A part's CPU-retry offer: it stays with its part while the queue runs,
+    // and clicking it when the engine is busy queues the retry instead.
+    canRetryUsingCpu: (part) => {
+      const entry = cpuRetries.find((item) => item.part === part && item.songId === (songId || pendingSeedSongIdRef.current));
+      return Boolean(entry) && canRetryUsingCpu(entry.run);
     },
+    handleRetryUsingCpu: (part) => {
+      const entry = cpuRetries.find((item) => item.part === part && item.songId === (songId || pendingSeedSongIdRef.current));
+      // Each offer is taken once: a second click before the page catches up
+      // would queue the same retry again.
+      if (!entry || takenRetriesRef.current.has(entry)) return;
+      takenRetriesRef.current.add(entry);
+      setCpuRetries((current) => current.filter((item) => item !== entry));
+      if (busyAction || generationInFlightRef.current) {
+        setPartQueue((current) => current.some((item) => item.part === part)
+          ? current
+          : [...current, {
+              id: crypto.randomUUID(),
+              part,
+              settings: entry.args.settingsSnapshot,
+              hardwareMode: "cpu",
+              sourceSnapshot: entry.args.sourceSnapshot,
+              addedAt: Date.now(),
+            }]);
+        return;
+      }
+      void handleGenerate(entry.args);
+    },
+    // the parts queue
+    runningPart,
+    partsQueued: partQueue.length > 0,
+    partQueuePlace,
+    queuePartRun,
+    removeFromPartQueue,
+    partLocked,
+    partSlotsRef,
     handleStopGenerate,
     liteOffer,
     liteSwitch,
@@ -3019,19 +4110,15 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     setDeckTab,
     // editor
     editor,
+    startPartInpaint,
     applyEditorChange,
     saveEditorDraft,
     workTab: activeWorkTab,
+    hasEditorSession,
     openWorkTab,
     editBlockedReason,
-    requestEditorSeek,
-    requestEditorPlayToggle,
-    setEditorPlaying,
     undoEditorChange,
     redoEditorChange,
-    setEditorTool,
-    setEditorSnap,
-    setEditorPlayhead,
     demucsArtifacts,
     activeDemucsId,
     activeDemucsArtifact,
@@ -3049,12 +4136,22 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     auditionDemucsStem,
     stopDemucsAudition,
     listenLive,
+    stageStem: stageStemPick.songId === songId ? stageStemPick.stem : null,
+    setStageStem: (stem) => setStageStemPick({ songId, stem: stem || null }),
     songBytes: sourceAudioBuffer,
+    sourceAudioUrl,
+    // Where the song's audio file lives on disk (desktop), for windowed
+    // decoding of a streaming (long) song, and its length in seconds.
+    audioSource: importedSong?.audioSource || null,
+    audioDurationSeconds: importedSong?.audioDurationSeconds || 0,
+    liveAnalysisAudioUrl,
     prepareDemucsSeparation,
     selectDemucsSeparation,
     // versions
     baseTrack,
     audioBuffer,
+    audioUrl,
+    audioDurationHint,
     audioLeadInSeconds,
     previewAudioError,
     activeVideoOffset,
@@ -3066,17 +4163,29 @@ export default function useGenerateProject({ importedSong, onSaved, onGeneratedS
     selectedSingleVersion,
     selectedCompareVersions,
     removeCandidate,
+    updateTakeMeta,
     // preview & compare orchestration
     previewMode,
     previewVersion,
     compareSelection,
     toggleCompareSelection,
+    setPartTakes,
+    stemPart,
+    setStemPart: selectStemPart,
+    partGenerator,
+    songParts,
+    saveSongPart,
+    partGenerators,
+    partGeneratorChoicesFor,
+    selectPartGenerator,
+    partInpaints: (part) => partCanInpaint(generators, part),
     toggleCompareMode,
     exitCompare,
     // final slots
     cleanedFinalSlots,
     finalSlotVersions,
     finalFilledCount,
+    finalHasParts,
     finalReadyLabel,
     finalTimingIssue,
     updateFinalSlot,

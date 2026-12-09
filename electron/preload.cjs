@@ -1,4 +1,15 @@
-const { contextBridge, ipcRenderer, webUtils } = require("electron");
+const { contextBridge, ipcRenderer, webFrame, webUtils } = require("electron");
+
+// Electron prefixes errors from ipcRenderer.invoke with the channel name.
+const IPC_ERROR_PREFIX = /^Error invoking remote method '[^']+': (?:Error: )?/;
+
+function invoke(channel, ...args) {
+  return ipcRenderer.invoke(channel, ...args).catch((error) => {
+    const clean = new Error(String(error?.message || error || "").replace(IPC_ERROR_PREFIX, ""));
+    if (error?.code !== undefined) clean.code = error.code;
+    throw clean;
+  });
+}
 
 function selectedFilePath(file) {
   try {
@@ -21,86 +32,109 @@ function selectedFileMetadata(file, extra = {}) {
   };
 }
 
+// A page closing its own window (window.close()) destroys the window without
+// its "close" event, so the hold that saves pending edits never runs. Ask main
+// to close it instead, as the title bar's X does. The page world reaches this
+// listener through a DOM event.
+const CLOSE_WINDOW_EVENT = "autochart:close-window";
+document.addEventListener(CLOSE_WINDOW_EVENT, () => ipcRenderer.send("window:closeWindow"));
+void webFrame.executeJavaScript(
+  `window.close = () => document.dispatchEvent(new CustomEvent(${JSON.stringify(CLOSE_WINDOW_EVENT)}));`
+).catch(() => {});
+
 contextBridge.exposeInMainWorld("autochart", {
   platform: process.platform,
   releaseSmoke: {
-    ping: () => ipcRenderer.invoke("releaseSmoke:ping"),
+    ping: () => invoke("releaseSmoke:ping"),
   },
   files: {
     registerGenerationInput: async (file) => {
       const source = selectedFileMetadata(file);
       return source
-        ? ipcRenderer.invoke("files:registerGenerationInput", source)
+        ? invoke("files:registerGenerationInput", source)
         : null;
     },
     registerLibraryAsset: async (file, role) => {
       const source = selectedFileMetadata(file, { role });
       return source
-        ? ipcRenderer.invoke("files:registerLibraryAsset", source)
+        ? invoke("files:registerLibraryAsset", source)
         : null;
     },
   },
   window: {
-    setFullscreen: (next) => ipcRenderer.invoke("window:setFullscreen", next),
-    isFullscreen: () => ipcRenderer.invoke("window:isFullscreen"),
+    setFullscreen: (next) => invoke("window:setFullscreen", next),
+    isFullscreen: () => invoke("window:isFullscreen"),
     onFullscreenChange: (callback) => {
       const listener = (_event, active) => callback(Boolean(active));
       ipcRenderer.on("window:fullscreen-changed", listener);
       return () => ipcRenderer.removeListener("window:fullscreen-changed", listener);
     },
+    // Closing the window waits (a few seconds at most) for `flush`, which
+    // saves edits still waiting on their autosave.
+    onCloseRequest: (flush) => {
+      const listener = (_event, requestId) => {
+        Promise.resolve()
+          .then(flush)
+          .catch(() => {})
+          .then(() => ipcRenderer.send("window:closeReady", requestId));
+      };
+      ipcRenderer.on("window:closeRequest", listener);
+      return () => ipcRenderer.removeListener("window:closeRequest", listener);
+    },
   },
   library: {
     isAvailable: () => true,
-    saveSong: (payload) => ipcRenderer.invoke("library:saveSong", payload),
-    patchSong: (payload) => ipcRenderer.invoke("library:patchSong", payload),
-    listSongs: () => ipcRenderer.invoke("library:listSongs"),
-    getSong: (id) => ipcRenderer.invoke("library:getSong", id),
+    saveSong: (payload) => invoke("library:saveSong", payload),
+    patchSong: (payload) => invoke("library:patchSong", payload),
+    mixSongStems: (payload) => invoke("library:mixSongStems", payload),
+    listSongs: () => invoke("library:listSongs"),
+    getSong: (id) => invoke("library:getSong", id),
     getProjectDeletionDetails: (id) =>
-      ipcRenderer.invoke("library:getProjectDeletionDetails", id),
-    trashProject: (payload) => ipcRenderer.invoke("library:trashProject", payload),
+      invoke("library:getProjectDeletionDetails", id),
+    trashProject: (payload) => invoke("library:trashProject", payload),
     getAssetUrl: (songId, fileName) =>
-      ipcRenderer.invoke("library:getAssetUrl", { songId, fileName }),
-    prepareVideoPreview: (source) => ipcRenderer.invoke("library:prepareVideoPreview", source),
+      invoke("library:getAssetUrl", { songId, fileName }),
+    prepareVideoPreview: (source) => invoke("library:prepareVideoPreview", source),
     getAssetSource: (songId, fileName) =>
-      ipcRenderer.invoke("library:getAssetSource", { songId, fileName }),
-    exportSong: (payload) => ipcRenderer.invoke("library:exportSong", payload),
-    chooseExportFolder: (labels) => ipcRenderer.invoke("library:chooseExportFolder", labels),
-    exportSongToChosenFolder: (payload) => ipcRenderer.invoke("library:exportSongToChosenFolder", payload),
+      invoke("library:getAssetSource", { songId, fileName }),
+    exportSong: (payload) => invoke("library:exportSong", payload),
+    chooseExportFolder: (labels) => invoke("library:chooseExportFolder", labels),
+    exportSongToChosenFolder: (payload) => invoke("library:exportSongToChosenFolder", payload),
     saveSongToCloneHeroLibrary: (payload) =>
-      ipcRenderer.invoke("library:saveSongToCloneHeroLibrary", payload),
+      invoke("library:saveSongToCloneHeroLibrary", payload),
   },
   settings: {
     isAvailable: () => true,
-    get: () => ipcRenderer.invoke("settings:get"),
-    dismissRecovery: () => ipcRenderer.invoke("settings:dismissRecovery"),
-    update: (patch) => ipcRenderer.invoke("settings:update", patch),
-    chooseProjectsFolder: (labels) => ipcRenderer.invoke("settings:chooseProjectsFolder", labels),
-    chooseModelsFolder: (labels) => ipcRenderer.invoke("settings:chooseModelsFolder", labels),
-    chooseCustomModelFolder: (labels) => ipcRenderer.invoke("settings:chooseCustomModelFolder", labels),
-    chooseCacheFolder: (labels) => ipcRenderer.invoke("settings:chooseCacheFolder", labels),
+    get: () => invoke("settings:get"),
+    dismissRecovery: () => invoke("settings:dismissRecovery"),
+    update: (patch) => invoke("settings:update", patch),
+    chooseProjectsFolder: (labels) => invoke("settings:chooseProjectsFolder", labels),
+    chooseModelsFolder: (labels) => invoke("settings:chooseModelsFolder", labels),
+    chooseCustomModelFolder: (labels) => invoke("settings:chooseCustomModelFolder", labels),
+    chooseCacheFolder: (labels) => invoke("settings:chooseCacheFolder", labels),
     chooseCloneHeroLibraryFolder: (labels) =>
-      ipcRenderer.invoke("settings:chooseCloneHeroLibraryFolder", labels),
+      invoke("settings:chooseCloneHeroLibraryFolder", labels),
     clearCloneHeroLibraryFolder: () =>
-      ipcRenderer.invoke("settings:clearCloneHeroLibraryFolder"),
-    resetPath: (key) => ipcRenderer.invoke("settings:resetPath", key),
-    markSetupComplete: () => ipcRenderer.invoke("settings:markSetupComplete"),
-    openPath: (key) => ipcRenderer.invoke("settings:openPath", key),
-    clearCache: (expectedPath) => ipcRenderer.invoke("settings:clearCache", expectedPath),
+      invoke("settings:clearCloneHeroLibraryFolder"),
+    resetPath: (key) => invoke("settings:resetPath", key),
+    markSetupComplete: () => invoke("settings:markSetupComplete"),
+    openPath: (key) => invoke("settings:openPath", key),
+    clearCache: (expectedPath) => invoke("settings:clearCache", expectedPath),
   },
   notices: {
-    open: (key) => ipcRenderer.invoke("notices:open", key),
+    open: (key) => invoke("notices:open", key),
   },
   updates: {
     isAvailable: () => true,
-    get: () => ipcRenderer.invoke("updates:get"),
-    check: () => ipcRenderer.invoke("updates:check"),
-    download: () => ipcRenderer.invoke("updates:download"),
-    image: () => ipcRenderer.invoke("updates:image"),
-    install: () => ipcRenderer.invoke("updates:install"),
-    dismiss: () => ipcRenderer.invoke("updates:dismiss"),
-    markAnnounced: () => ipcRenderer.invoke("updates:markAnnounced"),
-    markWhatsNewSeen: () => ipcRenderer.invoke("updates:markWhatsNewSeen"),
-    openPage: () => ipcRenderer.invoke("updates:openPage"),
+    get: () => invoke("updates:get"),
+    check: () => invoke("updates:check"),
+    download: () => invoke("updates:download"),
+    image: () => invoke("updates:image"),
+    install: () => invoke("updates:install"),
+    dismiss: () => invoke("updates:dismiss"),
+    markAnnounced: () => invoke("updates:markAnnounced"),
+    markWhatsNewSeen: () => invoke("updates:markWhatsNewSeen"),
+    openPage: () => invoke("updates:openPage"),
     onState: (callback) => {
       const listener = (_event, state) => callback(state);
       ipcRenderer.on("updates:state", listener);
@@ -109,8 +143,9 @@ contextBridge.exposeInMainWorld("autochart", {
   },
   modelSetup: {
     isAvailable: () => true,
-    scan: (options) => ipcRenderer.invoke("modelSetup:scan", { fresh: Boolean(options?.fresh) }),
-    install: (packId) => ipcRenderer.invoke("modelSetup:install", typeof packId === "string" ? packId : ""),
+    scan: (options) => invoke("modelSetup:scan", { fresh: Boolean(options?.fresh) }),
+    install: (packId) => invoke("modelSetup:install", typeof packId === "string" ? packId : ""),
+    remove: (request) => invoke("modelSetup:remove", typeof request === "string" ? request : String(request?.packId || "")),
     onInstallEvent: (callback) => {
       const listener = (_event, payload) => callback(payload);
       ipcRenderer.on("modelSetup:installEvent", listener);
@@ -119,31 +154,57 @@ contextBridge.exposeInMainWorld("autochart", {
   },
   youtube: {
     isAvailable: () => true,
-    lookup: (url) => ipcRenderer.invoke("youtube:lookup", { url: String(url || "") }),
+    lookup: (url) => invoke("youtube:lookup", { url: String(url || "") }),
     download: ({ jobId, mode, backgroundImage } = {}) =>
-      ipcRenderer.invoke("youtube:download", { jobId: String(jobId || ""), mode: mode === "video" ? "video" : "audio", backgroundImage: Boolean(backgroundImage) }),
-    cancel: (jobId) => ipcRenderer.invoke("youtube:cancel", String(jobId || "")),
-    discard: (jobId) => ipcRenderer.invoke("youtube:discard", String(jobId || "")),
+      invoke("youtube:download", { jobId: String(jobId || ""), mode: mode === "video" ? "video" : "audio", backgroundImage: Boolean(backgroundImage) }),
+    cancel: (jobId) => invoke("youtube:cancel", String(jobId || "")),
+    discard: (jobId) => invoke("youtube:discard", String(jobId || "")),
     onProgress: (callback) => {
       const listener = (_event, payload) => callback(payload);
       ipcRenderer.on("youtube:progress", listener);
       return () => ipcRenderer.removeListener("youtube:progress", listener);
     },
   },
+  lyrics: {
+    isAvailable: () => true,
+    request: (name, params) => invoke("lyrics:request", name, params),
+    toRomaji: (text) => invoke("lyrics:toRomaji", text),
+  },
   hardware: {
     isAvailable: () => true,
-    probe: () => ipcRenderer.invoke("hardware:probe"),
+    probe: () => invoke("hardware:probe"),
+  },
+  // Usage counts from the page: one payload, fire and forget; the main
+  // process checks the gate (electron/usageCounts.cjs).
+  usage: {
+    count: (payload) => {
+      try {
+        ipcRenderer.send("usage:count", payload);
+      } catch {
+        // Counting is best-effort.
+      }
+    },
+  },
+  // In-app feedback: one message at a time; the main process checks the
+  // payload and sends it (electron/feedback.cjs).
+  feedback: {
+    isAvailable: () => true,
+    send: (payload) => invoke("feedback:send", payload),
   },
   engine: {
     isAvailable: () => true,
-    getManifest: () => ipcRenderer.invoke("engine:getManifest"),
-    generateChart: (payload) => ipcRenderer.invoke("engine:generateChart", payload),
-    inpaintChart: (payload) => ipcRenderer.invoke("engine:inpaintChart", payload),
-    cancelJob: (payload) => ipcRenderer.invoke("engine:cancelJob", payload),
-    keepAwake: (on) => ipcRenderer.invoke("engine:keepAwake", Boolean(on)),
-    prepareDemucs: (payload) => ipcRenderer.invoke("engine:prepareDemucs", payload),
-    readDemucsStem: (payload) => ipcRenderer.invoke("engine:readDemucsStem", payload),
-    seedSeparation: (payload) => ipcRenderer.invoke("engine:seedSeparation", payload),
+    getManifest: () => invoke("engine:getManifest"),
+    generateChart: (payload) => invoke("engine:generateChart", payload),
+    inpaintChart: (payload) => invoke("engine:inpaintChart", payload),
+    alignLyrics: (payload) => invoke("engine:alignLyrics", payload),
+    cancelJob: (payload) => invoke("engine:cancelJob", payload),
+    keepAwake: (on) => invoke("engine:keepAwake", Boolean(on)),
+    prepareDemucs: (payload) => invoke("engine:prepareDemucs", payload),
+    readDemucsStem: (payload) => invoke("engine:readDemucsStem", payload),
+    readEngineCacheUrl: (payload) => invoke("engine:engineCacheUrl", payload),
+    decodeAudioWindow: (payload) => invoke("engine:decodeAudioWindow", payload),
+    cancelAudioWindows: (payload) => invoke("engine:cancelAudioWindows", payload),
+    seedSeparation: (payload) => invoke("engine:seedSeparation", payload),
     onJobEvent: (callback) => {
       const listener = (_event, payload) => callback(payload);
       ipcRenderer.on("engine:jobEvent", listener);

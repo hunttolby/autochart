@@ -14,34 +14,7 @@ const {
 const NODE_VERSION = manifest.node.version;
 const PROJECT_ROOT = path.join(__dirname, "..");
 const TAR_BUNDLE_COMPONENTS = [
-  { name: "tar", version: "7.5.22", license: "BlueOak-1.0.0", packagePath: "node_modules/tar/package.json" },
-  {
-    name: "@isaacs/fs-minipass",
-    version: "4.0.1",
-    license: "ISC",
-    packagePath: "node_modules/@isaacs/fs-minipass/package.json",
-  },
-  { name: "minipass", version: "7.1.3", license: "BlueOak-1.0.0", packagePath: "node_modules/minipass/package.json" },
-  { name: "minizlib", version: "3.1.0", license: "MIT", packagePath: "node_modules/minizlib/package.json" },
-  { name: "chownr", version: "3.0.0", license: "BlueOak-1.0.0", packagePath: "node_modules/chownr/package.json" },
-  {
-    name: "yallist",
-    version: "5.0.0",
-    license: "BlueOak-1.0.0",
-    packagePath: "node_modules/tar/node_modules/yallist/package.json",
-  },
-];
-const TAR_BUNDLE_NOTICES = [
-  {
-    bundledName: "@isaacs/fs-minipass",
-    checkedInPath: "docs/fs-minipass-isc.txt",
-    upstreamPath: "node_modules/@isaacs/fs-minipass/LICENSE",
-  },
-  {
-    bundledName: "minizlib",
-    checkedInPath: "docs/minizlib-mit.txt",
-    upstreamPath: "node_modules/minizlib/LICENSE",
-  },
+  { name: "tar", version: "8.1.5", license: "BlueOak-1.0.0", packagePath: "node_modules/tar/package.json" },
 ];
 
 function assertPackageMetadata(packagePath, expected, label) {
@@ -192,6 +165,8 @@ function findResourcesDir(appOutDir) {
 function isAllowedAppFile(relative, platform, arch, distAllowlist = new Set()) {
   const exact = new Set([
     "LICENSE",
+    "LICENSE-MODELS.md",
+    "NOTICE",
     "package.json",
     "config/supported-targets.json",
     "config/supported-targets.cjs",
@@ -206,23 +181,57 @@ function isAllowedAppFile(relative, platform, arch, distAllowlist = new Set()) {
     "shared/projectFile.js",
     "shared/chartDelay.js",
     "shared/timingSignature.js",
+    "shared/librarySummary.js",
+    "shared/partTake.js",
+    "shared/takeMerge.js",
+    "shared/partTracks.js",
+    "shared/songIni.js",
+    "shared/jaLyrics.js",
+    "shared/chartMidi.js",
+    "shared/vocalsExport.js",
+    "shared/stemSplit.js",
+    "shared/stemTables.js",
+    "shared/modelCatalog.js",
+    "shared/usageEvents.js",
+    "shared/usageFields.js",
+    "shared/feedbackAsk.js",
+    "shared/starPowerRules.js",
     "engine/lib/generationStages.cjs",
     "engine/lib/chartTiming.mjs",
     "engine/lib/transcriberSettings.mjs",
     "engine/lib/finishProcess.cjs",
     "engine/lib/onnx/package.json",
+    "engine/licenses/apache-2.0.txt",
     "engine/licenses/beat-this-mit.txt",
+    "engine/licenses/cc-by-nc-4.0.txt",
     "engine/licenses/cc-by-nc-sa-4.0.txt",
     "engine/licenses/demucs-mit.txt",
     "engine/licenses/fretformer-2-attribution.txt",
+    "engine/licenses/fretformer-3-model-license-1.0.txt",
+    "engine/licenses/fretformer-3-notice.txt",
+    "engine/licenses/model-components-attribution.txt",
     "engine/licenses/model-pack-attribution.txt",
+    "engine/licenses/msst-mit.txt",
     "docs/blueoak-1.0.0.txt",
-    "docs/fs-minipass-isc.txt",
     "docs/lgpl-2.1.txt",
     "docs/xiph-bsd.txt",
     "docs/libvpx-bsd.txt",
     "docs/dav1d-bsd.txt",
-    "docs/minizlib-mit.txt",
+    "docs/lgpl-3.0.txt",
+    "docs/gpl-3.0.txt",
+    "docs/moonscraper-bsd.txt",
+    "docs/apache-2.0.txt",
+    "docs/ipadic.txt",
+    "node_modules/kuromoji/package.json",
+    "node_modules/kuromoji/LICENSE-2.0.txt",
+    "node_modules/doublearray/package.json",
+    "node_modules/doublearray/LICENSE.txt",
+    "node_modules/doublearray/doublearray.js",
+    "node_modules/async/package.json",
+    "node_modules/async/dist/async.js",
+    "node_modules/wanakana/package.json",
+    "node_modules/wanakana/LICENSE",
+    "node_modules/wanakana/cjs/index.js",
     "docs/onnxruntime-third-party-notices.txt",
     "docs/third-party-notices.md",
     "docs/privacy.md",
@@ -232,7 +241,7 @@ function isAllowedAppFile(relative, platform, arch, distAllowlist = new Set()) {
     "node_modules/onnxruntime-common/package.json",
     "node_modules/onnxruntime-common/dist/cjs/package.json",
     "node_modules/tar/package.json",
-    "node_modules/tar/dist/commonjs/index.min.js",
+    "node_modules/tar/dist/commonjs/server/index.min.js",
     "node_modules/tar/dist/commonjs/package.json",
     "node_modules/yauzl/package.json",
     "node_modules/yauzl/index.js",
@@ -243,12 +252,115 @@ function isAllowedAppFile(relative, platform, arch, distAllowlist = new Set()) {
   ]);
   if (exact.has(relative)) return true;
   if (relative.startsWith("dist/")) return isAllowedPackagedDistFile(relative) && distAllowlist.has(relative);
-  if (/^electron\/[^/]+\.cjs$/.test(relative)) return true;
+  if (/^electron\/[^/]+\.(?:cjs|mjs)$/.test(relative)) return true;
   if (/^engine\/bin\/[^/]+\.cjs$/.test(relative)) return true;
   if (/^engine\/lib\/onnx\/[^/]+\.(?:cjs|mjs)$/.test(relative)) return true;
   if (/^node_modules\/onnxruntime-node\/dist\/[^/]+\.js$/.test(relative)) return true;
+  if (/^node_modules\/kuromoji\/src\/.+\.js$/.test(relative)) return true;
+  if (/^node_modules\/kuromoji\/dict\/[^/]+\.dat\.gz$/.test(relative)) return true;
   if (/^node_modules\/onnxruntime-common\/dist\/cjs\/[^/]+\.js$/.test(relative)) return true;
   return relative.startsWith(`node_modules/onnxruntime-node/bin/napi-v6/${platform}/${arch}/`);
+}
+
+// Every file the packaged main process, preload and engine load by a relative
+// path must be in package.json build.files and in the allowlist above, or the
+// installed app fails at launch with "Cannot find module".
+const PACKAGED_ENTRY_POINTS = ["electron/main.cjs", "electron/preload.cjs"];
+const RELATIVE_REFERENCE_PATTERNS = [
+  /\brequire\(\s*["'`](\.{1,2}\/[^"'`]+)["'`]\s*\)/g,
+  /\bimport\(\s*["'`](\.{1,2}\/[^"'`]+)["'`]\s*\)/g,
+  /\b(?:import|export)\s[^"'`;]*?\bfrom\s*["'`](\.{1,2}\/[^"'`]+)["'`]/g,
+  /\bimport\s*["'`](\.{1,2}\/[^"'`]+)["'`]/g,
+  /new URL\(\s*["'`](\.{1,2}\/[^"'`]+)["'`]\s*,\s*import\.meta\.url\s*\)/g,
+  /path\.join\(\s*__dirname\s*,\s*["'`]([^"'`/][^"'`]*\.(?:cjs|mjs|js))["'`]\s*\)/g,
+];
+
+function stripComments(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^:"'`\\])\/\/[^\n]*/g, "$1");
+}
+
+function resolveRelativeModule(root, fromRelative, specifier) {
+  const base = path.posix.normalize(path.posix.join(path.posix.dirname(fromRelative), specifier));
+  const candidates = [base, `${base}.cjs`, `${base}.mjs`, `${base}.js`, `${base}.json`];
+  for (const candidate of candidates) {
+    const absolute = path.join(root, candidate);
+    if (fs.existsSync(absolute) && fs.statSync(absolute).isFile()) return [candidate];
+  }
+  const directory = path.join(root, base);
+  if (fs.existsSync(directory) && fs.statSync(directory).isDirectory()) {
+    const packagePath = `${base}/package.json`;
+    let main = "index.js";
+    if (fs.existsSync(path.join(root, packagePath))) {
+      main = JSON.parse(fs.readFileSync(path.join(root, packagePath), "utf8")).main || main;
+    }
+    const resolved = resolveRelativeModule(root, `${base}/package.json`, `./${main}`);
+    return fs.existsSync(path.join(root, packagePath)) ? [packagePath, ...resolved] : resolved;
+  }
+  return [base];
+}
+
+function packagedEntryPoints(root) {
+  const entries = [...PACKAGED_ENTRY_POINTS];
+  const engineManifest = JSON.parse(fs.readFileSync(path.join(root, "engine", "manifest.json"), "utf8"));
+  for (const value of Object.values(engineManifest.entry || {}).flat()) {
+    const match = /^\{engineRoot\}\/(.+)$/.exec(String(value));
+    if (match) entries.push(`engine/${match[1]}`);
+  }
+  return entries;
+}
+
+function collectPackagedSourceGraph(root = PROJECT_ROOT) {
+  const seen = new Set();
+  const edges = [];
+  const queue = packagedEntryPoints(root);
+  while (queue.length) {
+    const relative = queue.shift();
+    if (seen.has(relative)) continue;
+    seen.add(relative);
+    const absolute = path.join(root, relative);
+    if (!fs.existsSync(absolute) || !/\.(?:cjs|mjs|js)$/.test(relative)) continue;
+    const source = stripComments(fs.readFileSync(absolute, "utf8"));
+    for (const pattern of RELATIVE_REFERENCE_PATTERNS) {
+      for (const match of source.matchAll(pattern)) {
+        const specifier = match[1].startsWith(".") ? match[1] : `./${match[1]}`;
+        for (const target of resolveRelativeModule(root, relative, specifier)) {
+          edges.push({ from: relative, to: target });
+          queue.push(target);
+        }
+      }
+    }
+  }
+  return { files: [...seen].sort(), edges };
+}
+
+function assertPackagedSourceGraph(root = PROJECT_ROOT, buildFiles = null) {
+  const sourcePackage = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+  const patterns = buildFiles || sourcePackage.build?.files || [];
+  const { minimatch } = require("minimatch");
+  const included = patterns.filter((pattern) => !pattern.startsWith("!"));
+  const excluded = patterns.filter((pattern) => pattern.startsWith("!")).map((pattern) => pattern.slice(1));
+  const inBuildFiles = (relative) =>
+    included.some((pattern) => minimatch(relative, pattern, { dot: true })) &&
+    !excluded.some((pattern) => minimatch(relative, pattern, { dot: true }));
+  const problems = [];
+  const { files, edges } = collectPackagedSourceGraph(root);
+  for (const { from, to } of edges) {
+    if (to.startsWith("../") || path.isAbsolute(to)) {
+      problems.push(`${from} loads ${to}, outside the app`);
+    } else if (!fs.existsSync(path.join(root, to))) {
+      problems.push(`${from} loads ${to}, which does not exist`);
+    } else if (!inBuildFiles(to)) {
+      problems.push(`${from} loads ${to}, which is not in package.json build.files`);
+    } else if (!isAllowedAppFile(to, "linux", "x64")) {
+      problems.push(`${from} loads ${to}, which is not in the packaged file allowlist`);
+    }
+  }
+  if (problems.length) {
+    throw new Error(`Packaged app would miss files it loads:\n${[...new Set(problems)].join("\n")}`);
+  }
+  return files;
 }
 
 function assertCommand(executable, args, expectedText, label) {
@@ -313,6 +425,12 @@ function assertPackageContents({
   if (unexpected.length) {
     throw new Error(`Unexpected packaged app files:\n${unexpected.map((file) => `  ${file}`).join("\n")}`);
   }
+  assertPackagedSourceGraph(PROJECT_ROOT);
+  const packagedFiles = new Set(appFiles);
+  const missingSources = collectPackagedSourceGraph(PROJECT_ROOT).files.filter((relative) => !packagedFiles.has(relative));
+  if (missingSources.length) {
+    throw new Error(`Packaged app is missing files it loads:\n${missingSources.map((file) => `  ${file}`).join("\n")}`);
+  }
 
   const appLicense = path.join(appDir, "LICENSE");
   if (!appFiles.includes("LICENSE")) throw new Error("Packaged app is missing its AGPL LICENSE.");
@@ -338,12 +456,6 @@ function assertPackageContents({
     TAR_BUNDLE_COMPONENTS[0],
     "Packaged tar runtime"
   );
-  for (const notice of TAR_BUNDLE_NOTICES) {
-    const upstreamPath = path.join(PROJECT_ROOT, notice.upstreamPath);
-    const checkedInPath = path.join(PROJECT_ROOT, notice.checkedInPath);
-    assertExactCopy(upstreamPath, checkedInPath, `Checked-in ${notice.bundledName} notice`);
-    assertExactCopy(upstreamPath, path.join(appDir, notice.checkedInPath), `Packaged ${notice.bundledName} notice`);
-  }
   const blueOakPath = path.join(PROJECT_ROOT, "docs", "blueoak-1.0.0.txt");
   const blueOakText = fs.readFileSync(blueOakPath, "utf8");
   if (!blueOakText.includes("Blue Oak Model License") ||
@@ -352,7 +464,7 @@ function assertPackageContents({
     throw new Error("Packaged Blue Oak notice is not the complete version 1.0.0 license text.");
   }
   assertExactCopy(blueOakPath, path.join(appDir, "docs", "blueoak-1.0.0.txt"), "Packaged Blue Oak notice");
-  for (const notice of ["lgpl-2.1.txt", "xiph-bsd.txt", "libvpx-bsd.txt", "dav1d-bsd.txt"]) {
+  for (const notice of ["lgpl-2.1.txt", "xiph-bsd.txt", "libvpx-bsd.txt", "dav1d-bsd.txt", "lgpl-3.0.txt", "gpl-3.0.txt", "moonscraper-bsd.txt"]) {
     assertExactCopy(path.join(PROJECT_ROOT, "docs", notice), path.join(appDir, "docs", notice), `Packaged FFmpeg/Xiph notice ${notice}`);
   }
 
@@ -470,6 +582,8 @@ module.exports.assertPackageContents = assertPackageContents;
 module.exports.assertBundledLicenses = assertBundledLicenses;
 module.exports.collectPackagedDistAllowlist = collectPackagedDistAllowlist;
 module.exports.isAllowedAppFile = isAllowedAppFile;
+module.exports.assertPackagedSourceGraph = assertPackagedSourceGraph;
+module.exports.collectPackagedSourceGraph = collectPackagedSourceGraph;
 
 if (require.main === module) {
   const appOutDir = process.argv[2] || path.join("release", "linux-unpacked");

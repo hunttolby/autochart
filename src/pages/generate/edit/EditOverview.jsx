@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { FRET_COLORS } from "../../../data/notePalette.js";
 import { barEndTick, regionsCover, regionsOverlap } from "./editRegions.js";
+import { fmtTime } from "../useGenerateProject.js";
 
 // The whole song in two bands that share one playhead. The top band is the
 // song's sections: clicking one hands it to the screen (which picks or unpicks
@@ -34,12 +35,7 @@ function barProfile(doc, bars) {
 // How close (in px) the pointer must be to a section start to snap to it.
 const SNAP_PX = 8;
 
-function fmtTime(seconds) {
-  const s = Math.max(0, Math.floor(seconds || 0));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-}
-
-export default function EditOverview({ doc, bars, sections, regions, lifted = null, origin = null, pending, loops = [], activeLoop = -1, view, playheadTick, endTick, onScrub, onSection }) {
+export default function EditOverview({ doc, bars, sections, regions, lifted = null, origin = null, pending, loops = [], activeLoop = -1, view, playheadTick, endTick, onScrub, onSection, laneColors = FRET_COLORS, openColor = "#a66be3" }) {
   const canvasRef = useRef(null);
   const trackRef = useRef(null);
   const scrubRef = useRef(null);
@@ -74,7 +70,7 @@ export default function EditOverview({ doc, bars, sections, regions, lifted = nu
         const bh = Math.max(3, (bar.count / max) * maxH);
         let lane = 0;
         for (let i = 1; i < 5; i += 1) if (bar.lanes[i] > bar.lanes[lane]) lane = i;
-        ctx.fillStyle = bar.open > bar.lanes[lane] ? "#a66be3" : FRET_COLORS[lane];
+        ctx.fillStyle = bar.open > bar.lanes[lane] ? openColor : laneColors[lane];
         ctx.beginPath();
         ctx.roundRect(x, h - 3 - bh, bw, bh, Math.min(2, bw / 2));
         ctx.fill();
@@ -84,7 +80,7 @@ export default function EditOverview({ doc, bars, sections, regions, lifted = nu
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(paint);
     observer?.observe(track);
     return () => observer?.disconnect();
-  }, [doc, bars, total]);
+  }, [doc, bars, total, laneColors, openColor]);
 
   const tickAt = (e) => {
     const rect = trackRef.current.getBoundingClientRect();
