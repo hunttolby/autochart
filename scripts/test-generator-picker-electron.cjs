@@ -14,6 +14,7 @@
 // - Fretformer 2 Lite is listed but never the default while it isn't downloaded.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
+const fsSync = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -24,6 +25,8 @@ const library = require("../electron/libraryStore.cjs");
 const chartWriter = require("../shared/chartWriter.js");
 const engineManifest = require("../engine/manifest.json");
 const ROOT = path.resolve(__dirname, "..");
+// The guitar picker lists guitar models only; drums, bass and vocals pick theirs per part.
+const GUITAR_GENERATORS = engineManifest.generators.filter((generator) => (generator.capabilities?.instrument || "guitar") === "guitar");
 const V1_ID = "autochart.fretformer.v1-onnx";
 const KEPT_IDS = [
   "autochart.fretformer.v2-onnx",
@@ -44,6 +47,13 @@ if (!SIX_STEM?.capabilities?.structureMarkers?.includes("solos")) {
 // The Fretformer 2 download: missing at first, ready after.
 const DOWNLOADED_LATER = new Set(KEPT_IDS);
 
+// The renderer's saved picks (localStorage) live in userData: a fresh one
+// each run, so one run's picks don't carry into the next.
+const userData = fsSync.mkdtempSync(path.join(os.tmpdir(), "autochart-picker-user-data-"));
+app.setPath("userData", userData);
+// Electron writes there until it exits.
+process.on("exit", () => fsSync.rmSync(userData, { recursive: true, force: true }));
+
 function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -60,7 +70,10 @@ async function main() {
   let fillInDrafts = false;
   let win;
   try {
-    assert.deepEqual(engineManifest.generators.map((generator) => generator.id), [V1_ID, ...KEPT_IDS, LITE_ID, CUSTOM_ID]);
+    assert.deepEqual(
+      GUITAR_GENERATORS.map((generator) => generator.id),
+      [V1_ID, ...KEPT_IDS, LITE_ID, ...GUITAR_GENERATORS.filter((g) => g.id.startsWith("autochart.fretformer.v3")).map((g) => g.id), CUSTOM_ID],
+    );
     const chartText = chartWriter.writeChartText([[0, 0, 0], [192, 1, 0]], {
       title: "Picker fixture", difficulty: "expert", resolution: 192, syncLines: ["0 = B 120000"],
     }).text;
@@ -102,7 +115,7 @@ async function main() {
       assets: { audio: { name: "song.wav", mime: "audio/wav", data: await fs.readFile(path.join(ROOT, "fixtures/demo/autochart-demo-30s.wav")) } },
     });
     ipcMain.handle("settings:get", () => ({ setupComplete: true }));
-    ipcMain.handle("library:listSongs", () => library.listSongs(context));
+    ipcMain.handle("library:listSongs", () => library.listSongSummaries(context));
     ipcMain.handle("library:getSong", (_event, id) => library.getSong(context, id));
     ipcMain.handle("library:saveSong", (_event, payload) => library.saveSong(context, payload));
     ipcMain.handle("library:patchSong", (_event, payload) => library.patchSong(context, payload));
@@ -147,7 +160,7 @@ async function main() {
       define: { "process.env.NODE_ENV": '"development"', "import.meta.env.DEV": "true" }, logLevel: "silent",
     });
     await fs.copyFile(path.join(ROOT, "src/styles.css"), path.join(temp, "app.css"));
-    await fs.writeFile(path.join(temp, "index.html"), '<link rel="stylesheet" href="app.css"><div id="root"></div><script src="app.js"></script>');
+    await fs.writeFile(path.join(temp, "index.html"), '<meta charset="utf-8"><link rel="stylesheet" href="app.css"><div id="root"></div><script src="app.js"></script>');
     // Hidden windows stop painting after navigation, so screenshots render offscreen.
     win = new BrowserWindow({
       show: false,
@@ -205,7 +218,7 @@ async function main() {
     await waitFor(() => evaluate('Boolean(document.querySelector(".model-plate-picker select"))'), "model picker");
     assert.deepEqual(
       await pickerOptions(),
-      engineManifest.generators.filter((g) => g.id !== BETA_ID && !NEVER_LISTED.has(g.id)).map((g) => [g.id, g.label]),
+      GUITAR_GENERATORS.filter((g) => g.id !== BETA_ID && !NEVER_LISTED.has(g.id)).map((g) => [g.id, g.label]),
       "Fretformer 2 is listed before it is downloaded; Lite is not",
     );
     const pickModel = (id) => evaluate(`(() => {
@@ -261,7 +274,7 @@ async function main() {
     await waitFor(() => evaluate('Boolean(document.querySelector(".model-plate-picker select"))'), "model picker");
     assert.deepEqual(
       await pickerOptions(),
-      engineManifest.generators.filter((g) => g.id !== BETA_ID && !NEVER_LISTED.has(g.id)).map((g) => [g.id, g.label]),
+      GUITAR_GENERATORS.filter((g) => g.id !== BETA_ID && !NEVER_LISTED.has(g.id)).map((g) => [g.id, g.label]),
       "Inpaint is not offered while Write whole charts is off",
     );
 
@@ -272,7 +285,7 @@ async function main() {
     await waitFor(async () => (await pickerOptions()).some(([id]) => id === BETA_ID), "Inpaint in the picker");
     assert.deepEqual(
       await pickerOptions(),
-      engineManifest.generators.filter((g) => !NEVER_LISTED.has(g.id)).map((g) => [g.id, g.id === BETA_ID ? `${g.label} · Beta` : g.label]),
+      GUITAR_GENERATORS.filter((g) => !NEVER_LISTED.has(g.id)).map((g) => [g.id, g.id === BETA_ID ? `${g.label} · Beta` : g.label]),
     );
     assert.equal(await evaluate('document.querySelector(".model-plate-picker select").value'), SIX_STEM.id, "Fretformer 2 is the default once downloaded");
     assert.equal(await evaluate('Boolean(document.querySelector(".model-plate-badge"))'), false, "no badge");
@@ -366,7 +379,20 @@ async function main() {
       { name: "+1s lead-in", current: false, separated: true, stems: v1Rows, action: "" },
     ]);
     await screenshotDeck("5-separations-v1");
-    console.log("generator picker: listed before download, downloaded model default, six-stem knobs and payload, separation rows, Mark solos and Force a solo, Beta label passed");
+    // Vocals has two models of its own: the part's model plate becomes a picker
+    // (large first), and the pick goes in the vocals generate payload.
+    const VOCALS = engineManifest.generators.filter((generator) => generator.capabilities?.instrument === "vocals");
+    assert.equal(VOCALS.length, 2, "two vocals models in the manifest");
+    await evaluate(`(() => { document.querySelector('.part-switch [role="tab"][aria-label="Vocals"]').click(); return true; })()`);
+    await waitFor(() => evaluate('Boolean(document.querySelector(".model-plate-picker select[aria-label=\\"Vocals model\\"]"))'), "vocals model picker");
+    assert.deepEqual(await pickerOptions(), VOCALS.map((g) => [g.id, g.label]), "both vocals models are listed");
+    assert.equal(await evaluate('document.querySelector(".model-plate-picker select").value'), VOCALS[0].id, "the large model is the default");
+    await pickModel(VOCALS[1].id);
+    await waitFor(async () => (await evaluate('document.querySelector(".model-plate-picker select").value')) === VOCALS[1].id, "small vocals model picked");
+    await click("Generate vocals");
+    await waitFor(() => payloads.length === 4, "vocals generate payload");
+    assert.equal(payloads[3].generatorId, VOCALS[1].id, "the vocals payload carries the picked model");
+    console.log("generator picker: listed before download, downloaded model default, six-stem knobs and payload, separation rows, Mark solos and Force a solo, Beta label, vocals model choice passed");
   } finally {
     win?.destroy();
     await fs.rm(temp, { recursive: true, force: true });

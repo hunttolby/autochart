@@ -11,6 +11,9 @@ import { graphPath } from "./runtime.mjs";
 import { roundMelTables, tableChannels, melRecipe } from "./melTables.mjs";
 
 const CHANNEL_ORDER = ["full", "drums", "bass", "vocals", "other"];
+const TRANSCRIBER_MEL_HOP = 512;
+const DEFAULT_MEL_CHUNK_FRAMES = 16384; // ~6.3 min at hop=512 (~5.5 min at hop=441); bounds GPU Conv1d VRAM on hour+ audio
+const DEFAULT_MEL_MARGIN_FRAMES = 4; // >= ceil((n_fft / 2) / hop) for n_fft<=2048, hop>=441
 const FRAME_DURATION = 512 / 22050; // 0.023219954648526078
 const FRAMES_PER_BEAT = 32;
 const MEL_DB_FLOOR = -80.0;
@@ -21,16 +24,87 @@ async function loadMelSession(manifest, device = "cpu") {
   return createSession(graphPath(manifest, "transcriber-mel"), { device });
 }
 
+// Runs a purely local STFT->mel ONNX graph (Pad -> Conv1d -> MatMul -> Log)
+// in frame-aligned chunks when the audio exceeds `chunkFrames`, so hour-long
+// songs don't allocate multi-GB Conv1d scratch buffers on WebGPU. Songs up to
+// `chunkFrames` take the exact single-pass path.
+async function runChunkedMelGraph(session, mono, {
+  outName = "mel_db",
+  layout = "MT", // "MT" -> [nMels, nFrames], "TM" -> [..., nFrames, nMels]
+  hop = TRANSCRIBER_MEL_HOP,
+  chunkFrames = DEFAULT_MEL_CHUNK_FRAMES,
+  marginFrames = DEFAULT_MEL_MARGIN_FRAMES,
+} = {}) {
+  const L = mono.length;
+  const totalFrames = hop > 0 && L > 0 ? Math.floor(L / hop) + 1 : 0;
+  if (!(hop > 0) || totalFrames <= chunkFrames) {
+    const wavT = tensor("float32", mono, [mono.length]);
+    try {
+      const out = await runSession(session, { wav: wavT });
+      const t = out[outName];
+      const dims = t.dims;
+      const mel = await t.getData(true);
+      if (layout === "MT") {
+        return { mel, nMels: dims[0], nFrames: dims[1] };
+      }
+      return { mel, nFrames: dims[dims.length - 2], nMels: dims[dims.length - 1] };
+    } finally {
+      wavT.dispose?.();
+    }
+  }
+
+  let nMels = 0;
+  let merged = null;
+  for (let f0 = 0; f0 < totalFrames; f0 += chunkFrames) {
+    const f1 = Math.min(totalFrames, f0 + chunkFrames);
+    const leftM = f0 === 0 ? 0 : marginFrames;
+    const isLast = f1 >= totalFrames;
+    const srcStart = (f0 - leftM) * hop;
+    const srcEnd = isLast ? L : Math.min(L, (f1 + marginFrames) * hop);
+    const sub = mono.subarray(srcStart, srcEnd);
+    const wavT = tensor("float32", sub, [sub.length]);
+    let data;
+    let dims;
+    try {
+      const out = await runSession(session, { wav: wavT });
+      const t = out[outName];
+      dims = t.dims;
+      data = await t.getData(true);
+    } finally {
+      wavT.dispose?.();
+    }
+    const keep = f1 - f0;
+    if (layout === "MT") {
+      const M = dims[0];
+      const Tc = dims[1];
+      if (!merged) {
+        nMels = M;
+        merged = new Float32Array(M * totalFrames);
+      }
+      for (let m = 0; m < M; m += 1) {
+        const rowOff = m * Tc + leftM;
+        merged.set(data.subarray(rowOff, rowOff + keep), m * totalFrames + f0);
+      }
+    } else {
+      const Tc = dims[dims.length - 2];
+      const M = dims[dims.length - 1];
+      if (!merged) {
+        nMels = M;
+        merged = new Float32Array(totalFrames * M);
+      }
+      const copyFrames = Math.min(keep, Math.max(0, Tc - leftM));
+      merged.set(data.subarray(leftM * M, (leftM + copyFrames) * M), f0 * M);
+    }
+  }
+  return { mel: merged, nMels, nFrames: totalFrames };
+}
+
 async function runMelGraph(session, mono) {
-  const wavT = tensor("float32", mono, [mono.length]);
-  const out = await runSession(session, { wav: wavT });
-  const mel = await out.mel_db.getData(true);
-  const dims = out.mel_db.dims;
-  return {
-    mel,
-    nMels: dims[0],
-    nFrames: dims[1],
-  };
+  return runChunkedMelGraph(session, mono, {
+    outName: "mel_db",
+    layout: "MT",
+    hop: TRANSCRIBER_MEL_HOP,
+  });
 }
 
 function normalizeMelDb(mel) {
@@ -135,7 +209,8 @@ async function stemMelTables({
 }
 
 // melTables: the separation's stored tables; without them they are made
-// from stemMonos22050 first.
+// from stemMonos22050 first. keepDb: channels whose mels come back as dB
+// under the shared reference ([80 * nFramesFinal], before normalizing).
 async function buildBeatMel({
   melSession,
   fullMono22050,
@@ -147,12 +222,14 @@ async function buildBeatMel({
   log = null,
   channelOrder = CHANNEL_ORDER,
   refOnlyMixes = DEFAULT_REF_ONLY_MIXES,
+  keepDb = [],
 }) {
   const tables = melTables || await stemMelTables({
     melSession, fullMono22050, stemMonos22050, channelOrder, refOnlyMixes, log,
   });
+  // Tables may hold more (the stem model's listen-only stems); the model reads these.
   const expected = tableChannels(channelOrder, refOnlyMixes);
-  if (tables.channels.join(",") !== expected.join(",")) {
+  if (expected.some((name) => !tables.mels[name])) {
     throw new Error(`buildBeatMel: stored mel tables hold ${tables.channels.join(", ")}, the model reads ${expected.join(", ")}`);
   }
   let full = fullMono22050;
@@ -165,7 +242,7 @@ async function buildBeatMel({
   if (fullMel.nMels !== 80) throw new Error(`transcriber mel: expected 80 mels, got ${fullMel.nMels}`);
   const mels = { ...tables.mels, full: fullMel };
   let maxMel = -Infinity;
-  for (const name of ["full", ...tables.channels]) {
+  for (const name of ["full", ...expected]) {
     const { mel } = mels[name];
     for (let i = 0; i < mel.length; i += 1) {
       if (mel[i] > maxMel) maxMel = mel[i];
@@ -180,6 +257,7 @@ async function buildBeatMel({
   }
 
   const normed = {};
+  const db = {};
   for (const name of channelOrder) {
     const { mel, nFrames } = mels[name];
     const shared = new Float32Array(80 * nFramesFinal);
@@ -189,6 +267,7 @@ async function buildBeatMel({
       }
     }
     normed[name] = normalizeMelDb(shared);
+    if (keepDb.includes(name)) db[name] = shared;
   }
 
   let nBeats = beatTimes.length - 1;
@@ -225,7 +304,7 @@ async function buildBeatMel({
   }
 
   const beatMask = new Uint8Array(nBeats).fill(1);
-  return { beatMel: out, beatMask, nBeats, nChannels, nFramesFinal, refDb, melTables: tables };
+  return { beatMel: out, beatMask, nBeats, nChannels, nFramesFinal, refDb, melTables: tables, db };
 }
 
 export {
@@ -233,10 +312,12 @@ export {
   stemMelTables,
   loadMelSession,
   runMelGraph,
+  runChunkedMelGraph,
   normalizeMelDb,
   beatMelWindowsForChannel,
   CHANNEL_ORDER,
   DEFAULT_REF_ONLY_MIXES,
+  DEFAULT_MEL_CHUNK_FRAMES,
   FRAME_DURATION,
   FRAMES_PER_BEAT,
 };

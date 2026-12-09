@@ -11,7 +11,15 @@ const path = require("path");
 const { execFile } = require("child_process");
 const { Worker } = require("worker_threads");
 const { graphPath, loadNpz } = require("./modelsManifest.cjs");
-const { installHost } = require("./runtime.mjs");
+const { installHost, notifySessionReset } = require("./runtime.mjs");
+
+async function releaseSession(session) {
+  if (!session) return;
+  try {
+    if (typeof session.release === "function") await session.release();
+    else if (typeof session.dispose === "function") await session.dispose();
+  } catch { /* ignore */ }
+}
 
 function defaultThreads() {
   try {
@@ -144,15 +152,10 @@ async function probeWebgpuAvailable(probeGraphPath, { log = null } = {}) {
       graphOptimizationLevel: "all",
     });
     const actualDevice = sessionDevice(probe, "webgpu");
+    await releaseSession(probe);
     if (actualDevice !== "webgpu") {
       if (log) log(`[sessionLoader] WebGPU probe initialized ${actualDevice || "an unknown provider"}`);
-      if (typeof probe.dispose === "function") {
-        try { probe.dispose(); } catch { /* ignore */ }
-      }
       return false;
-    }
-    if (typeof probe.dispose === "function") {
-      try { probe.dispose(); } catch { /* ignore */ }
     }
     if (log) log(`[sessionLoader] WebGPU probe succeeded`);
     return true;
@@ -187,11 +190,19 @@ async function resolveDevice(requested, probeGraphPath, opts = {}) {
 }
 
 const sessionCache = new Map();
+const rawSessions = new Set();
 
-function cacheKey(onnxPath, resolvedDevice, preferredOutputLocation, cpuGraph = null, gpuGraph = null) {
+async function createRawSession(source, sessionOptions) {
+  const session = await ort.InferenceSession.create(source, sessionOptions);
+  rawSessions.add(session);
+  return session;
+}
+
+function cacheKey(onnxPath, resolvedDevice, preferredOutputLocation, cpuGraph = null, gpuGraph = null, threads = 0) {
   const graph = resolvedDevice === "cpu" ? cpuGraph : resolvedDevice === "webgpu" ? gpuGraph : null;
   const variant = graph ? `|${graph.name}` : "";
-  return `${onnxPath}|${resolvedDevice}|${JSON.stringify(preferredOutputLocation || {})}${variant}`;
+  const pool = resolvedDevice === "cpu" && threads > 0 ? `|t${threads}` : "";
+  return `${onnxPath}|${resolvedDevice}|${JSON.stringify(preferredOutputLocation || {})}${variant}${pool}`;
 }
 
 // options.cpuGraph { name, rewrite(bytes) -> bytes | null }: a CPU session
@@ -251,10 +262,20 @@ function latchRuntimeFallback(device, reason, log) {
   }
 }
 
-async function createSession(onnxPath, options = {}) {
+// options.deviceSources(device): the graph's own file for a device (graphFile
+// in manifest.mjs), or null; the device's session loads it instead. Asked only
+// for the device the session lands on, and for the CPU on a fallback.
+function deviceSourceOf(options, device) {
+  const sources = options.deviceSources;
+  if (!sources) return null;
+  return typeof sources === "function" ? sources(device) : sources[device] || null;
+}
+
+async function createSession(defaultPath, options = {}) {
   const requestedDevice = normalizeDevice(options.device);
-  const resolvedDevice = await resolveDevice(requestedDevice, onnxPath, { log: options.log || null });
-  const key = cacheKey(onnxPath, resolvedDevice, options.preferredOutputLocation, options.cpuGraph, options.gpuGraph);
+  const resolvedDevice = await resolveDevice(requestedDevice, defaultPath, { log: options.log || null });
+  const onnxPath = deviceSourceOf(options, resolvedDevice) || defaultPath;
+  const key = cacheKey(onnxPath, resolvedDevice, options.preferredOutputLocation, options.cpuGraph, options.gpuGraph, options.threads);
   const cached = sessionCache.get(key);
   if (cached) return cached;
 
@@ -266,6 +287,8 @@ async function createSession(onnxPath, options = {}) {
     // the CPU loaded, charting ran 2-4x slower. Results are the same.
     extra: { session: { intra_op: { allow_spinning: "0" }, inter_op: { allow_spinning: "0" } } },
   };
+  // options.threads: a CPU session's own thread count (default: one per core)
+  if (resolvedDevice === "cpu" && options.threads > 0) sessionOptions.intraOpNumThreads = options.threads;
   if (resolvedDevice === "webgpu" && options.preferredOutputLocation) {
     sessionOptions.preferredOutputLocation = options.preferredOutputLocation;
   }
@@ -280,11 +303,12 @@ async function createSession(onnxPath, options = {}) {
     if (isAcceleratedDevice(resolvedDevice)) {
       const reason = err && err.message ? String(err.message).split("\n")[0] : String(err);
       latchRuntimeFallback(resolvedDevice, reason, options.log || null);
-      const cpuKey = cacheKey(onnxPath, "cpu", options.preferredOutputLocation, options.cpuGraph);
+      const cpuPath = deviceSourceOf(options, "cpu") || defaultPath;
+      const cpuKey = cacheKey(cpuPath, "cpu", options.preferredOutputLocation, options.cpuGraph, null, options.threads);
       const cachedCpu = sessionCache.get(cpuKey);
       if (cachedCpu) return cachedCpu;
       const cpuOptions = { ...sessionOptions, executionProviders: ["cpu"] };
-      session = await createCpuSession(onnxPath, cpuOptions, options);
+      session = await createCpuSession(cpuPath, cpuOptions, options);
       sessionCache.set(cpuKey, session);
       try { session.__resolvedDevice = "cpu"; } catch { /* ignore */ }
       return session;
@@ -293,15 +317,15 @@ async function createSession(onnxPath, options = {}) {
   }
   const actualDevice = sessionDevice(session, resolvedDevice);
   if (isAcceleratedDevice(resolvedDevice) && actualDevice !== resolvedDevice) {
-    try { session.dispose?.(); } catch { /* ignore */ }
+    await releaseSession(session);
     latchRuntimeFallback(
       resolvedDevice,
       `session initialized ${actualDevice || "an unknown provider"}`,
       options.log || null
     );
-    return createSession(onnxPath, { ...options, device: "cpu" });
+    return createSession(defaultPath, { ...options, device: "cpu" });
   }
-  const actualKey = cacheKey(onnxPath, actualDevice, options.preferredOutputLocation, options.cpuGraph, options.gpuGraph);
+  const actualKey = cacheKey(onnxPath, actualDevice, options.preferredOutputLocation, options.cpuGraph, options.gpuGraph, options.threads);
   sessionCache.set(actualKey, session);
   try {
     session.__resolvedDevice = actualDevice;
@@ -309,8 +333,13 @@ async function createSession(onnxPath, options = {}) {
   return session;
 }
 
+// Where Node has Float16Array, onnxruntime-common turns fp16 data into one,
+// which onnxruntime-node's binding reads as empty: fp16 inputs keep their
+// Uint16Array.
 function tensor(type, data, dims) {
-  return new ort.Tensor(type, data, dims);
+  const t = new ort.Tensor(type, data, dims);
+  if (type === "float16" && data instanceof Uint16Array && !(t.data instanceof Uint16Array)) t.cpuData = data;
+  return t;
 }
 async function runSession(session, inputs) {
   return session.run(inputs);
@@ -340,18 +369,58 @@ function startStftWorkers(count) {
   });
 }
 
+// Model folder files read in pieces (the vocal model's embedding rows): one
+// open handle per file.
+const modelFiles = new Map();
+async function readModelBytes(manifest, file, offset = 0, length = null) {
+  const full = path.join(manifest.folder, file);
+  if (length == null) return new Uint8Array(await fs.promises.readFile(full));
+  let handle = modelFiles.get(full);
+  if (!handle) {
+    handle = fs.promises.open(full, "r");
+    modelFiles.set(full, handle);
+  }
+  const out = new Uint8Array(length);
+  const { bytesRead } = await (await handle).read(out, 0, length, offset);
+  if (bytesRead !== length) throw new Error(`${file}: read ${bytesRead} of ${length} bytes at ${offset}`);
+  return out;
+}
+
 function clearSessionCache() {
   sessionCache.clear();
+  rawSessions.clear();
+  notifySessionReset();
+  resetAutoDeviceResolution();
+}
+
+// Release every live ONNX session (cached and raw) and close open model file
+// handles. Dropping the last WebGPU session tears down the Dawn/Vulkan device
+// cleanly before process exit, so driver background compiler threads finish
+// before libc static destructors run.
+async function releaseAllSessions() {
+  const sessions = new Set([...sessionCache.values(), ...rawSessions]);
+  sessionCache.clear();
+  rawSessions.clear();
+  notifySessionReset();
+  for (const session of sessions) {
+    await releaseSession(session);
+  }
+  const handles = Array.from(modelFiles.values());
+  modelFiles.clear();
+  for (const pending of handles) {
+    try { await (await pending).close(); } catch { /* ignore */ }
+  }
   resetAutoDeviceResolution();
 }
 
 installHost({
   createSession,
-  createRawSession: (source, sessionOptions) => ort.InferenceSession.create(source, sessionOptions),
+  createRawSession,
   tensor,
   sessionDevice,
   graphSource: graphPath,
   loadTables: async (manifest, file) => loadNpz(path.join(manifest.folder, file)),
+  readModelBytes,
   hardwareThreads,
   startStftWorkers,
 });
@@ -361,6 +430,7 @@ module.exports = {
   tensor,
   runSession,
   clearSessionCache,
+  releaseAllSessions,
   normalizeDevice,
   resolveDevice,
   probeWebgpu,

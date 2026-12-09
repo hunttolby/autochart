@@ -5,6 +5,7 @@
 
 import { FRET_COLORS } from "../../../data/notePalette.js";
 import { t, tn } from "../../../i18n/index.js";
+import { sectionTicksOn } from "../../../../shared/partTracks.js";
 
 // Bar start ticks from the time-signature map, through the end of the song.
 // A `TS n d` bar is n beats of a 1/d note: resolution * 4 / d ticks per beat.
@@ -119,6 +120,12 @@ export function extendToEnd(bars, regions, songEndTick, index) {
   return normalizeRegions(regions.map((r, i) => (i === index ? { startTick: r.startTick, endTick } : r)));
 }
 
+// The span a loop plays: the one the playhead is in, else the next one after
+// it, else the first. Null with no spans (they are sorted).
+export function loopSpanAt(spans, tick) {
+  return spans.find((s) => tick >= s.startTick && tick < s.endTick) || spans.find((s) => s.startTick > tick) || spans[0] || null;
+}
+
 export function regionBarCount(bars, region) {
   return barIndexAt(bars, region.endTick - 1) - barIndexAt(bars, region.startTick) + 1;
 }
@@ -180,7 +187,7 @@ const SECTION_KINDS = [
   { kind: "outro", match: /outro|end|ending/i, color: FRET_COLORS[1] },
 ];
 
-function sectionKind(name) {
+export function sectionKind(name) {
   return SECTION_KINDS.find((entry) => entry.match.test(name)) || { kind: "other", color: "#8a93b8" };
 }
 
@@ -226,6 +233,16 @@ export function sectionsFromDoc(doc, endTick, bars = []) {
       endTick: next ? next.tick : Math.max(songEnd || marker.tick, marker.tick + 1),
     };
   });
+}
+
+// The events an open take's editor reads its sections from: the take's own
+// when they name any (a guitar take keeps the sections its run wrote), else
+// the song's (parts.songSections, in seconds) moved onto the take's beat map.
+// `text` is the take's chart and `leadInMs` its lead-in.
+export function sectionEventsFor(events, songList, text, leadInMs = 0) {
+  if ((events || []).some((event) => /^section\s/i.test(String(event.text || "")))) return events;
+  if (!songList?.length || !text) return [];
+  return sectionTicksOn(songList, text, leadInMs).map((section) => ({ tick: section.tick, text: `section ${section.name}` }));
 }
 
 // The Inpaint history as a timeline: one group per press of Inpaint, newest

@@ -9,31 +9,25 @@ import { chartProvenance } from "../../../../shared/chartProvenance.js";
 // marker opens a solo and `E soloend` closes it (Moonscraper writes them
 // unquoted; we tolerate quotes when reading). Star power uses `S 2 <ticks>`.
 
-import { TRACK_BY_DIFFICULTY, parseChart } from "../../../lib/chart/parseChart.js";
+import { parseChart } from "../../../lib/chart/parseChart.js";
 import { buildTempoMap } from "../../../lib/chart/tempoMap.js";
-import { newVersionId } from "../../../services/songSchema.js";
+import { newVersionId, sourceVariantMeta } from "../../../services/songSchema.js";
+import { findSection, partSectionName, PART_INFO } from "../../../../shared/partTracks.js";
+import { cleanStarPower } from "../../../../shared/chartWriter.js";
 
 const FRET_FORCE = 5;
 const FRET_TAP = 6;
 const FRET_OPEN = 7;
 
-export function sectionNameForDifficulty(difficulty = "expert") {
-  return TRACK_BY_DIFFICULTY[difficulty] || TRACK_BY_DIFFICULTY.expert;
-}
-
-// Locates a `[Section] { ... }` block and reports the body line range.
-function findSection(lines, sectionName) {
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].trim() !== `[${sectionName}]`) continue;
-    let open = i + 1;
-    while (open < lines.length && lines[open].trim() !== "{") open++;
-    if (open >= lines.length) return null;
-    let close = open + 1;
-    while (close < lines.length && lines[close].trim() !== "}") close++;
-    if (close >= lines.length) return null;
-    return { header: i, open, bodyStart: open + 1, bodyEnd: close, close };
-  }
-  return null;
+// A range's ends as whole ticks, the earlier first and none before 0, or null
+// when they aren't numbers or the range would be empty.
+export function wholeSpan(a, b) {
+  const x = Math.round(Number(a));
+  const y = Math.round(Number(b));
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const startTick = Math.max(0, Math.min(x, y));
+  const endTick = Math.max(0, Math.max(x, y));
+  return endTick > startTick ? { startTick, endTick } : null;
 }
 
 function bodyLinesFor(chartText, sectionName) {
@@ -81,21 +75,23 @@ function makeRangeId(kind) {
 /**
  * Parse one difficulty track into an editable document. Notes are grouped by
  * tick with per-lane sustain preserved. Returns null pieces that the caller
- * blends with the canonical chart text.
+ * blends with the canonical chart text. `part` picks the track (guitar or
+ * bass: both are five frets and open notes).
  */
-export function parseEditableChart(chartText, difficulty = "expert") {
+export function parseEditableChart(chartText, difficulty = "expert", part = "guitar") {
   const text = String(chartText || "");
   const chart = parseChart(text);
   const resolution = chart.song.resolution || 192;
   const tempoMap = buildTempoMap(chart.sync, resolution);
 
+  const tracks = chart[PART_INFO[part].tracksKey] || chart.tracks;
   let chosen = difficulty;
-  if (!chart.tracks[chosen]) {
+  if (!tracks[chosen]) {
     const order = ["expert", "hard", "medium", "easy"];
-    chosen = order.find((d) => chart.tracks[d]) || Object.keys(chart.tracks)[0] || difficulty;
+    chosen = order.find((d) => tracks[d]) || Object.keys(tracks)[0] || difficulty;
   }
 
-  const sectionName = sectionNameForDifficulty(chosen);
+  const sectionName = partSectionName(part, chosen);
   const body = bodyLinesFor(text, sectionName);
 
   // tick -> editable note
@@ -132,14 +128,9 @@ export function parseEditableChart(chartText, difficulty = "expert") {
       }
     } else if (type === "S") {
       const parts = rest.split(/\s+/);
-      if (Number(parts[0]) === 2) {
-        starPower.push({
-          id: makeRangeId("starPower"),
-          kind: "starPower",
-          startTick: tick,
-          endTick: tick + (Number(parts[1]) || 0),
-        });
-      }
+      const length = Number(parts[1]);
+      const span = Number(parts[0]) === 2 && length > 0 ? wholeSpan(tick, tick + length) : null;
+      if (span) starPower.push({ id: makeRangeId("starPower"), kind: "starPower", ...span });
     } else if (type === "E") {
       const kind = soloMarkerKind(`E ${rest}`);
       if (kind) soloMarkers.push({ tick, kind });
@@ -292,6 +283,32 @@ export function snapTicks(resolution, snap) {
   return Math.max(1, Math.round((resolution * 4) / denominator));
 }
 
+// Whether a grid ("1/64"...) falls on whole ticks at this resolution ("off"
+// always does).
+export function snapFits(resolution, snap) {
+  if (!snap || snap === "off") return true;
+  const denominator = Number(String(snap).split("/")[1]) || 0;
+  return denominator > 0 && Number.isInteger((resolution * 4) / denominator);
+}
+
+// The grid to use for `snap` at this resolution: itself when it fits, else
+// the nearest coarser one that does (options run from coarse to fine).
+export function fitSnap(resolution, snap, options) {
+  if (snapFits(resolution, snap)) return snap;
+  const at = options.indexOf(snap);
+  for (let i = at - 1; i >= 0; i -= 1) if (options[i] !== "off" && snapFits(resolution, options[i])) return options[i];
+  return "off";
+}
+
+// How far Duplicate puts a copy of a selection that spans `span` ticks (first
+// note to last): past the selection by one grid step, on the grid. With the
+// grid off the step is a 1/32 note.
+export function duplicateOffset(span, step, resolution) {
+  const unit = step || Math.max(1, Math.round(resolution / 8));
+  const total = Math.max(0, span) + unit;
+  return step ? Math.ceil(total / step) * step : total;
+}
+
 export function quantizeTick(tick, resolution, snap) {
   const step = snapTicks(resolution, snap);
   if (!step) return Math.max(0, Math.round(tick));
@@ -360,14 +377,15 @@ function noteLinesForTick(note, indent) {
 }
 
 /**
- * Rewrites only the difficulty track section of chartText from the editor doc.
+ * Rewrites only the track section the doc was read from (its part and
+ * difficulty) in chartText from the editor doc.
  * Managed lines (N notes, `S 2` star power, `E solo`/`E soloend`) are
  * regenerated; any other body line (non-SP `S`, other `E` events) is preserved
  * at its original tick. Output is sorted by tick with a stable per-tick order.
  */
-export function writeEditableChart(chartText, difficulty, doc) {
+export function writeEditableChart(chartText, doc) {
   const text = String(chartText || "");
-  const sectionName = sectionNameForDifficulty(difficulty || doc.difficulty);
+  const { sectionName } = doc;
   const indent = detectIndent(bodyLinesFor(text, sectionName));
 
   // Preserve unmanaged body lines (keep them attached to their tick).
@@ -410,10 +428,10 @@ export function writeEditableChart(chartText, difficulty, doc) {
   if (section) {
     const before = lines.slice(0, section.bodyStart);
     const after = lines.slice(section.bodyEnd);
-    return [...before, ...bodyOut, ...after].join("\n");
+    return cleanStarPower([...before, ...bodyOut, ...after].join("\n"));
   }
   const trimmed = text.replace(/\s*$/, "");
-  return `${trimmed}\n[${sectionName}]\n{\n${bodyOut.join("\n")}\n}\n`;
+  return cleanStarPower(`${trimmed}\n[${sectionName}]\n{\n${bodyOut.join("\n")}\n}\n`);
 }
 
 function playableNoteCount(doc) {
@@ -457,9 +475,7 @@ export function makeEditedVersion(sourceVersion, chartText, name, doc = null, ve
       editCount: (Number(sourceVersion?.meta?.editCount) || 0) + 1,
       // Preserve timing / source-audio identity so the draft stays compatible
       // with its siblings for final-chart assembly.
-      sourceVariantKey: sourceVersion?.meta?.sourceVariantKey,
-      sourceVariantLabel: sourceVersion?.meta?.sourceVariantLabel,
-      leadInSilenceMs: sourceVersion?.meta?.leadInSilenceMs,
+      ...sourceVariantMeta(sourceVersion),
       analysisAudioSha256: sourceVersion?.meta?.analysisAudioSha256,
       analysisAudioPath: sourceVersion?.meta?.analysisAudioPath,
       timingDetector: sourceVersion?.meta?.timingDetector,

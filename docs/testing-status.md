@@ -1,7 +1,33 @@
 # Beta testing status
 
-Updated 2026-09-26. This summarizes automated release verification and maintainer
+Updated 2026-12-06. This summarizes automated release verification and maintainer
 playtesting. Automated results and hands-on checks are recorded separately below.
+
+## v0.3.0 preparation status
+
+While `0.3.0` is being prepared on this branch, these automated contract,
+catalog, packaging, editor, save, export, web-store and compatibility harnesses
+pass locally: `test:i18n`, `test:package-allowlist`, `test:release-docs`,
+`test:usage-counts`, `test:feedback-ask`, `test:web-model-store`,
+`test:v010:frontend`, `test:v010:backend`, `test:installer`,
+`test:library-recovery`, `test:imported-final-chart`,
+`test:chart-interoperability`, `test:clone-hero-export`,
+`test:export-stems-reopen`, `test:drum-edit`, `test:vocal-lyrics`,
+`test:play-session` (also on the bundled Node runtime), the model-free part
+of `engine/test/sliding-window-long-songs.cjs` (`--skip-onnx`), the Vite desktop and web
+builds, the application-security, media-persistence and transactional-export
+scripts in `scripts/`, and the Hugging Face catalog and privacy checks.
+
+Pending before shipping `0.3.0`:
+- Redeploying `cloudflare/usage-counts` and uploading/pinning the Hugging Face
+  model repositories (`autochart-audio`, `fretformer-3`, `autochart-vocals`).
+- Final native packaged builds (`dist:linux`, `dist:win`, `dist:mac`), Electron
+  GUI suites (`test:generation-queue`, `test:generation-navigation`,
+  `test:library-folder-prompt`), full `npm run release:verify` /
+  `npm run smoke:generate` on tagged artifacts, and `.NET 10` / `YARG.Core`
+  `test:yarg-export`, `test:midi-export`, and `test:midi-import` runs.
+- Hands-on desktop, web, Clone Hero, and YARG verification on the final `0.3.0`
+  packages.
 
 ## Game compatibility
 
@@ -33,11 +59,11 @@ controlled cross-platform benchmark.
 
 ## Known generation limitations
 
-Timing and note quality vary. A recorded Windows full-song run exceeded the
-1,280-beat transcription limit and left part of the ending uncharted. This is
-not established as platform-specific. The model's length limits remain a
-documented beta limitation; extending them is outside the public-source and
-documentation preparation pass. See [generation tips](generation-tips.md).
+Timing and note quality vary. Fretformer 1 reads at most 1,280 beats (about 10
+minutes at 128 BPM), so a longer song's ending can be left uncharted; a
+recorded Windows full-song run hit this. Fretformer 2, Fretformer 3 and Vocals
+chart a long song a stretch at a time, up to 16,384 beats. See
+[generation tips](generation-tips.md).
 
 ## v0.1.0 release verification
 

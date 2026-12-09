@@ -1,6 +1,13 @@
 // icons.jsx — simple inline UI icons (stroke style)
 
 export const I = {
+  cup: (p) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" {...p}>
+      <path d="M4 9.5h12v4.5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5V9.5z" />
+      <path d="M16 11h1.5a2.5 2.5 0 0 1 0 5H16" />
+      <path d="M8 3.5c-.7.9-.7 1.8 0 2.7M12 3.5c-.7.9-.7 1.8 0 2.7" />
+    </svg>
+  ),
   star: (p) => (
     <svg viewBox="0 0 24 24" fill="currentColor" {...p}>
       <path d="M12 2.5l2.9 5.9 6.5.95-4.7 4.6 1.1 6.45L12 17.4l-5.8 3.05 1.1-6.45L2.6 9.35l6.5-.95z" />
@@ -358,6 +365,11 @@ export const I = {
       <path d="M7 4.5h4v15h-4zM13 4.5h4v15h-4z" />
     </svg>
   ),
+  stop: (p) => (
+    <svg viewBox="0 0 24 24" fill="currentColor" {...p}>
+      <rect x="6" y="6" width="12" height="12" rx="2" />
+    </svg>
+  ),
   volume: (p) => (
     <svg
       viewBox="0 0 24 24"
@@ -399,6 +411,24 @@ export const I = {
     >
       <circle cx="12" cy="12" r="9" />
       <path d="M12 11v5M12 8h.01" />
+    </svg>
+  ),
+  help: (p) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" {...p}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M9.6 9.3a2.5 2.5 0 0 1 4.85.85c0 1.65-2.45 2.2-2.45 3.6M12 17h.01" />
+    </svg>
+  ),
+  book: (p) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" {...p}>
+      <path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H11v16H5.5A1.5 1.5 0 0 1 4 18.5z" />
+      <path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H13v16h5.5a1.5 1.5 0 0 0 1.5-1.5z" />
+    </svg>
+  ),
+  chat: (p) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" {...p}>
+      <path d="M5.5 4h13A1.5 1.5 0 0 1 20 5.5v9a1.5 1.5 0 0 1-1.5 1.5H10l-4.5 4v-4h0A1.5 1.5 0 0 1 4 14.5v-9A1.5 1.5 0 0 1 5.5 4z" />
+      <path d="M8.5 9h7M8.5 12h4.5" />
     </svg>
   ),
   inbox: (p) => (
@@ -465,6 +495,20 @@ export const I = {
       <path d="M12 2c.5 4.5 3 7 7.5 7.5-4.5.5-7 3-7.5 7.5-.5-4.5-3-7-7.5-7.5C9 9 11.5 6.5 12 2z" />
     </svg>
   ),
+  layers: (p) => (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      {...p}
+    >
+      <path d="M12 3l9 5-9 5-9-5 9-5z" />
+      <path d="M3 13l9 5 9-5" />
+    </svg>
+  ),
   trash: (p) => (
     <svg
       viewBox="0 0 24 24"
@@ -491,6 +535,22 @@ export const I = {
       {...p}
     >
       <path d="M5 12h14" />
+    </svg>
+  ),
+  // A speedometer: the stage's playback speed.
+  speed: (p) => (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      {...p}
+    >
+      <path d="M4.2 17.5a9 9 0 1 1 15.6 0" />
+      <path d="M12 14.5l-3.5-4.5" />
+      <circle cx="12" cy="14.5" r="1.4" fill="currentColor" stroke="none" />
     </svg>
   ),
   restart: (p) => (
@@ -577,6 +637,22 @@ export const I = {
       <path d="M20 13v2a3 3 0 0 1-3 3H4" />
     </svg>
   ),
+  gamepad: (p) => (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      {...p}
+    >
+      <path d="M7 6h10a5 5 0 0 1 4.8 6.4l-1 3.6a2.6 2.6 0 0 1-4.4 1L15 15H9l-1.4 2a2.6 2.6 0 0 1-4.4-1l-1-3.6A5 5 0 0 1 7 6z" />
+      <path d="M8 9.5v3M6.5 11h3" />
+      <circle cx="15.5" cy="10" r="0.6" fill="currentColor" />
+      <circle cx="17.5" cy="12" r="0.6" fill="currentColor" />
+    </svg>
+  ),
   reuse: (p) => (
     <svg
       viewBox="0 0 24 24"
@@ -591,6 +667,52 @@ export const I = {
       <path d="M20 4v4.5h-4.5" />
       <path d="M20 12a8 8 0 0 1-13.7 5.6L4 15.5" />
       <path d="M4 20v-4.5h4.5" />
+    </svg>
+  ),
+  // Overlapping rectangles: copy a selection to the clipboard.
+  copy: (p) => (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      {...p}
+    >
+      <rect x="9" y="9" width="12" height="12" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </svg>
+  ),
+  // Clipboard: paste the clipboard at the playhead.
+  paste: (p) => (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      {...p}
+    >
+      <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+      <rect x="8" y="2" width="8" height="4" rx="1" />
+    </svg>
+  ),
+  // Copy with a plus: duplicate the selection after itself.
+  duplicate: (p) => (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      {...p}
+    >
+      <rect x="9" y="9" width="12" height="12" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+      <path d="M15 12.6v4.8M12.6 15h4.8" />
     </svg>
   ),
 };

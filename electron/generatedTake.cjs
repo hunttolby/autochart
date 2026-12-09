@@ -1,15 +1,28 @@
 const libraryStore = require("./libraryStore.cjs");
 
-// Commit before replying to the renderer. A navigation, reload, or lost IPC
-// listener cannot turn a successfully generated chart into an orphaned result.
+// Commit before replying to the renderer. A drum, bass or vocals take
+// (input.part "drums", "bass" or "vocals") goes in that part of the song
+// (shared/partTake.js), apart from the guitar takes. A navigation, reload, or
+// lost IPC listener cannot turn a successfully generated chart into an
+// orphaned result.
 async function persistGeneratedTake(context, projectId, result, input = {}) {
   if (result.status !== "completed" || !result.chartText) return result;
   if (typeof result.jobId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(result.jobId)) {
     throw new Error("Completed generation must include a valid job id.");
   }
   const { buildGeneratedVersion } = await import("../shared/generatedVersion.js");
-  const { importedFinalSlotSeed } = await import("../shared/finalSlots.js");
+  const { importedFinalSlotSeed, importedGuitarSlots } = await import("../shared/finalSlots.js");
+  const { PART_INFO } = await import("../shared/partTracks.js");
+  const { partTakeUpdate, songLengthOf, withSeparation } = await import("../shared/partTake.js");
   let savedVersion;
+  if (PART_INFO[input.part]?.ownTakes) {
+    await libraryStore.updateSong(context, projectId, (record) => {
+      const update = partTakeUpdate(record, result, input);
+      savedVersion = update.savedVersion;
+      return update.patch ? { record: { ...record, ...update.patch } } : null;
+    });
+    return { ...result, savedVersion, savedProjectId: projectId };
+  }
   await libraryStore.updateSong(context, projectId, (record) => {
     let versions = record.versions || [];
     if (record.source === "imported-chart" && record.chart?.text &&
@@ -40,35 +53,22 @@ async function persistGeneratedTake(context, projectId, result, input = {}) {
       id: "arr_final", name: "Final Chart", kind: "difficulty-slots", createdAt: now,
       slots: { easy: "", medium: "", hard: "", expert: "" },
     };
-    // Seed difficulties the imported chart already ships (Expert-only songs are
-    // the norm) so the final chart keeps them next to the generated take. This
-    // mirrors inferFinalSlots() in the renderer, which cannot run here: the
-    // renderer may have reloaded or navigated away by the time we commit.
-    const slots = importedFinalSlotSeed(versions);
-    for (const [slot, versionId] of Object.entries(final.slots || {})) {
-      if (versionId) slots[slot] = versionId;
-    }
+    // A song whose final chart was never set gets the difficulties the
+    // imported chart already ships (Expert-only songs are the norm), so the
+    // final chart keeps them next to the generated take. Once it is set, a
+    // slot the user emptied stays empty. The renderer may have reloaded or
+    // navigated away by the time we commit.
+    const slots = finalIndex < 0
+      ? importedFinalSlotSeed(versions)
+      : { easy: "", medium: "", hard: "", expert: "", ...importedGuitarSlots(final.slots || {}, versions) };
     // A take from the queue was asked for to be played, so it becomes the final
-    // chart's; the take it replaces stays in the project.
-    slots[difficulty] = (input.replaceFinal ? "" : final.slots?.[difficulty]) || savedVersion.id;
+    // chart's; the take it replaces stays in the project. Otherwise what the
+    // slot holds (an imported difficulty too) stays.
+    slots[difficulty] = (input.replaceFinal ? "" : slots[difficulty]) || savedVersion.id;
     const nextFinal = { ...final, slots, status: "ready", updatedAt: now, difficulties: Object.keys(slots).filter(key => slots[key]) };
     if (finalIndex < 0) arrangements.push(nextFinal);
     else arrangements[finalIndex] = nextFinal;
-    let sourceArtifacts = record.sourceArtifacts || {};
-    if (result.sourceSeparation) {
-      const separation = result.sourceSeparation;
-      const key = result.sourceTransform?.key || "lead-in:0";
-      const id = key === "lead-in:0" || separation.id !== "demucs_default"
-        ? separation.id : `demucs_default__${key.replace(/[^a-z0-9]+/gi, "_")}`;
-      const artifact = { ...separation, id, engineId: separation.id, status: "ready", createdAt: now, updatedAt: now, sourceTransform: result.sourceTransform, sourceVariantKey: key };
-      const demucs = sourceArtifacts.demucs || {};
-      sourceArtifacts = { ...sourceArtifacts, demucs: {
-        ...demucs,
-        activeId: key === "lead-in:0" ? id : demucs.activeId || "demucs_default",
-        activeBySourceVariant: { ...demucs.activeBySourceVariant, [key]: id },
-        items: [artifact, ...(demucs.items || []).filter(item => item.id !== id)],
-      } };
-    }
+    const sourceArtifacts = withSeparation(record.sourceArtifacts, result, now);
     return { record: {
       ...record, updatedAt: now, status: "charted",
       versions: [...versions, savedVersion], arrangements, sourceArtifacts,
@@ -81,11 +81,24 @@ async function persistGeneratedTake(context, projectId, result, input = {}) {
       },
       ...(!record.chart?.text ? {
         chart: { text: result.chartText },
-        meta: { ...record.meta, noteCount: savedVersion.meta.noteCount, durationSec: savedVersion.meta.durationSec, availableDifficulties: [difficulty] },
+        meta: { ...record.meta, noteCount: savedVersion.meta.noteCount, durationSec: songLengthOf(savedVersion), availableDifficulties: [difficulty] },
+      } : !record.meta?.durationSec && songLengthOf(savedVersion) ? {
+        meta: { ...record.meta, durationSec: songLengthOf(savedVersion) },
       } : {}),
     } };
   });
   return { ...result, savedVersion, savedProjectId: projectId };
 }
 
-module.exports = { persistGeneratedTake };
+// Whether a drums, bass or vocals run should also write the song's sections
+// (shared/partTake.js wantsSongSections).
+async function songSectionsWanted(context, projectId, input = {}) {
+  const { wantsSongSections } = await import("../shared/partTake.js");
+  try {
+    return wantsSongSections(await libraryStore.getSong(context, projectId), input.part);
+  } catch {
+    return false;
+  }
+}
+
+module.exports = { persistGeneratedTake, songSectionsWanted };

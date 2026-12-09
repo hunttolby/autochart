@@ -10,8 +10,12 @@ import {
   GAME_LIBRARY_SAVING_LABEL,
 } from "../data/gameLibrary.js";
 import { I } from "../icons.jsx";
+import { PartIcon, PartSlotDots, partSlotTitle } from "./generate/parts.jsx";
 import { takeTitle } from "./generate/takeNames.js";
+import { PARTS } from "../data/modelFamilies.js";
 import { plainText } from "../lib/richText.js";
+import { isGuitarTake, withImportedGuitarTakes } from "../../shared/finalSlots.js";
+import { exportsWithoutGuitar, partFinalSlots, partTakeCount } from "../../shared/partTracks.js";
 import useCoverAccent from "../hooks/useCoverAccent.js";
 import useLibraryFolderGate, { isMissingLibraryFolderError } from "../hooks/useLibraryFolderGate.js";
 import {
@@ -71,51 +75,22 @@ function latestVersion(versions) {
   return versions.reduce((latest, version) => (versionDate(version) > versionDate(latest) ? version : latest), null);
 }
 
-// Separated: stems on disk, or (usually) only their mel tables.
-function isSeparated(artifact) {
-  if (Object.values(artifact?.stems || {}).some((stem) => stem?.path)) return true;
-  return Object.values(artifact?.stemSets || {}).some((set) =>
-    set?.melTables || Object.values(set?.stems || {}).some((stem) => stem?.path)
-  );
-}
-
-function countValidationWarnings(value) {
-  if (!value) return 0;
-  if (Array.isArray(value)) return value.length;
-  if (typeof value !== "object") return 0;
-  let count = 0;
-  if (Array.isArray(value.warnings)) count += value.warnings.length;
-  if (Array.isArray(value.errors)) count += value.errors.length;
-  if (value.ok === false || value.valid === false) count += 1;
-  return count;
-}
-
-function hasValidation(value) {
-  return Boolean(value && typeof value === "object");
-}
-
 function versionNoteLabel(version) {
   const count = Number(version?.meta?.noteCount ?? version?.noteCount);
   return Number.isFinite(count) && count > 0 ? tn(Math.round(count), "{count} note", "{count} notes") : "-";
 }
 
-function versionValidationState(version) {
-  const chartValidation = version?.metrics?.chartValidation;
-  const packageValidation = version?.metrics?.packageValidation;
-  if (!hasValidation(chartValidation) && !hasValidation(packageValidation)) {
-    return null;
-  }
-  const warningCount = countValidationWarnings(chartValidation) + countValidationWarnings(packageValidation);
-  return warningCount ? { label: tn(warningCount, "{count} warning", "{count} warnings") } : null;
-}
-
 function buildProjectSummary(record) {
   const versions = Array.isArray(record?.versions) ? record.versions : [];
-  const sourceVersions = versions.filter((version) => version.id !== FINAL_VERSION_ID);
+  // An imported chart counts as a guitar take per difficulty it charts.
+  const sourceVersions = withImportedGuitarTakes(versions.filter((version) => version.id !== FINAL_VERSION_ID));
   const generatedVersions = sourceVersions.filter((version) => version.source === "generated");
   const finalSlots = finalSlotsFromRecord(record, sourceVersions);
   const finalSlotVersions = buildFinalSlotVersions(finalSlots, sourceVersions, FINAL_SLOT_DISPLAY_ORDER);
-  const finalAssignedCount = Object.values(finalSlotVersions).filter(Boolean).length;
+  // Drums, bass and vocals fill the final slots too; guitar's rows stay as they are.
+  const partSlots = { guitar: Object.fromEntries(FINAL_SLOT_DISPLAY_ORDER.map((difficulty) => [difficulty, Boolean(finalSlotVersions[difficulty])])), ...partFinalSlots(record) };
+  const finalAssignedCount = FINAL_SLOT_DISPLAY_ORDER.filter((difficulty) => PARTS.some((part) => partSlots[part.id]?.[difficulty])).length;
+  const guitarTakes = sourceVersions.filter(isGuitarTake).length;
   const finalIssue = finalValidationMessage(finalSlotVersions, FINAL_SLOT_DISPLAY_ORDER);
   const latestGenerated = latestVersion(generatedVersions);
 
@@ -123,10 +98,14 @@ function buildProjectSummary(record) {
     updated: fmtProjectDate(record?.updatedAt || record?.createdAt),
     finalSlots,
     finalSlotVersions,
+    partSlots,
     finalAssignedCount,
-    totalTakes: sourceVersions.length,
+    // An imported chart with no guitar difficulties is the song's chart, not a take.
+    totalTakes: guitarTakes + partTakeCount(record),
     latestTakeDate: latestGenerated ? fmtProjectDate(versionDate(latestGenerated)) : "",
-    canExportFinal: finalAssignedCount > 0 && !finalIssue,
+    // A song whose guitar difficulties hold nothing still exports when a part
+    // (drums, bass, vocals) fills its slots.
+    canExportFinal: (finalAssignedCount > 0 || exportsWithoutGuitar(record)) && !finalIssue,
     finalBlocker: finalIssue || t("Assign a difficulty first"),
   };
 }
@@ -247,7 +226,9 @@ function reuseUnchangedCards(next, prev = []) {
 function DetailPanel({
   song,
   record,
+  inQueue,
   onOpen,
+  onQueue,
   onToggleFavorite,
   onDeleteProject,
   onExportFinal,
@@ -256,7 +237,9 @@ function DetailPanel({
   theme,
 }) {
   const { tint } = useCoverAccent(song, theme);
-  const summary = buildProjectSummary(record);
+  const language = useLanguage();
+  // The page re-renders on every queue tick; the summary only changes with the record.
+  const summary = useMemo(() => buildProjectSummary(record), [record, language]);
   const actionDisabled = Boolean(actionBusy) || !summary.canExportFinal;
 
   return (
@@ -289,11 +272,18 @@ function DetailPanel({
               <b>{t("{count} of {total}", { count: summary.finalAssignedCount, total: FINAL_SLOT_DISPLAY_ORDER.length })}</b>
             </div>
           </div>
+          <div className="part-switch compact snapshot-parts">
+            {PARTS.map((part) => (
+              <span key={part.id} className="part-pill static" title={partSlotTitle(t(part.label), summary.partSlots[part.id])}>
+                <PartIcon part={part.id} />
+                <PartSlotDots filled={summary.partSlots[part.id]} />
+              </span>
+            ))}
+          </div>
           <div className="snapshot-diff-list">
             {FINAL_SLOT_DISPLAY_ORDER.map((difficulty) => {
               const assigned = summary.finalSlotVersions[difficulty];
               const diff = DIFF[difficulty];
-              const validation = versionValidationState(assigned);
               return (
                 <div
                   key={difficulty}
@@ -307,10 +297,7 @@ function DetailPanel({
                   </span>
                   <span className="snapshot-diff-value">
                     {assigned ? (
-                      <>
-                        <span>{versionNoteLabel(assigned)}</span>
-                        {validation && <span className="snapshot-diff-check warn">{validation.label}</span>}
-                      </>
+                      <span>{versionNoteLabel(assigned)}</span>
                     ) : (
                       <span>{t("Empty")}</span>
                     )}
@@ -334,6 +321,14 @@ function DetailPanel({
           onClick={() => onOpen(song.id)}
         >
           <I.open /> {t("Open project")}
+        </button>
+        <button
+          type="button"
+          className="act slim ghost"
+          onClick={() => onQueue(song.id)}
+          title={inQueue ? t("Open the queue") : t("Add this song to the queue")}
+        >
+          <I.queue /> <span>{inQueue ? t("View in queue") : t("Add to queue")}</span>
         </button>
         <div className="detail-action-row">
           <button
@@ -431,12 +426,16 @@ export default function Library({
   onImport,
   onCreate,
   openProjectIds = [],
+  busyProjectIds = [],
+  onProjectDeleted,
   refreshToken = 0,
   theme = "light",
   filter = "all",
   onCounts,
 }) {
   const [view, setView] = useState("grid");
+  const busyProjectIdsRef = useRef(busyProjectIds);
+  busyProjectIdsRef.current = busyProjectIds;
   const [selId, setSelId] = useState("");
   const [query, setQuery] = useState("");
   const [songs, setSongs] = useState(() => libraryCache?.songs || []);
@@ -575,7 +574,9 @@ export default function Library({
     setDropHot("");
     setImportError(null);
     setStatusMsg("");
-    readDrop(event.dataTransfer).then(({ folders, songs, directories, archives, file }) => {
+    readDrop(event.dataTransfer).then(({ folders, songs, directories, archives, file, skipped }) => {
+      // Archives that couldn't be opened are left out, and said so.
+      if (skipped.length) setStatusMsg(skipped.join(" "));
       if (folders.length || songs.length > 1 || (queueOpen && songs.length)) {
         if (bulkImportBusy()) setImportError(t("Songs are still importing. Drop more once they're in."));
         else {
@@ -583,7 +584,7 @@ export default function Library({
             .catch((err) => setImportError(err.message || String(err)));
         }
       } else if (directories || archives) {
-        setImportError(t("No Clone Hero songs in there. Each song needs a notes.chart and its audio."));
+        setImportError(t("No Clone Hero songs in there. Each song needs a notes.chart or notes.mid and its audio."));
       } else if (file) {
         onCreate?.(file);
       }
@@ -703,22 +704,43 @@ export default function Library({
   const pickAnchor = useRef("");
   const handlePick = useCallback((songId, event) => {
     const { records: allRecords, filtered: shown, queueOpen: picking } = pickRef.current;
-    if (!picking) {
-      setSelId(songId);
-      return;
-    }
     const recordFor = (id) => allRecords.find((record) => record.id === id);
     const from = shown.findIndex((song) => song.id === pickAnchor.current);
     const to = shown.findIndex((song) => song.id === songId);
-    if (event?.shiftKey && from >= 0 && to >= 0) {
+    const addRange = () =>
       addToQueue(shown.slice(Math.min(from, to), Math.max(from, to) + 1).map((song) => recordFor(song.id)));
-    } else {
-      toggleInQueue(recordFor(songId));
+    if (!picking) {
+      // Shift-click starts picking songs for the queue.
+      if (event?.shiftKey) {
+        addToQueue([recordFor(songId)]);
+        setQueueOpen(true);
+        pickAnchor.current = songId;
+      } else {
+        setSelId(songId);
+      }
+      return;
     }
+    // Shift-click takes a queued song back out, or adds every song up to one
+    // that isn't queued.
+    const queued = getQueue().items.some((item) => item.songId === songId);
+    if (event?.shiftKey && queued) {
+      removeFromQueue([songId]);
+      pickAnchor.current = "";
+      // Shift-clicking the last song back out puts the queue away again.
+      if (!getQueue().items.length) setQueueOpen(false);
+      return;
+    }
+    if (event?.shiftKey && from >= 0 && to >= 0) addRange();
+    else toggleInQueue(recordFor(songId));
     pickAnchor.current = songId;
   }, []);
   const addAllShown = () => addToQueue(filtered.map((song) => records.find((record) => record.id === song.id)));
   const selectedRecord = records.find((r) => r.id === selected?.id) || null;
+  const queueSong = (songId) => {
+    const record = records.find((r) => r.id === songId);
+    if (record) addToQueue([record]);
+    setQueueOpen(true);
+  };
 
   const openImportedSong = async (songId) => {
     const rec = await getSongRecord(songId);
@@ -740,8 +762,16 @@ export default function Library({
     if (!song) return;
     setImportError(null);
     setStatusMsg("");
-    if (getQueue().items.some((item) => item.songId === songId && item.runs.some((run) => run.status === "running"))) {
-      setImportError(t("This song is being charted. Stop the queue before deleting it."));
+    // Asked again after the confirm: a run can start while it's open.
+    const charting = () => {
+      if (getQueue().items.some((item) => item.songId === songId && item.runs.some((run) => run.status === "running"))) {
+        return t("This song is being charted. Stop the queue before deleting it.");
+      }
+      if (busyProjectIdsRef.current.includes(songId)) return t("This song is being charted. Stop it before deleting it.");
+      return "";
+    };
+    if (charting()) {
+      setImportError(charting());
       return;
     }
     try {
@@ -757,10 +787,15 @@ export default function Library({
         danger: true,
       });
       if (!confirmed) return;
+      if (charting()) {
+        setImportError(charting());
+        return;
+      }
 
       const result = await deleteProjectRecord(songId, details.path, details.title);
       revokeCoverUrl(songId);
       removeFromQueue([songId]);
+      onProjectDeleted?.(songId);
       await loadLibrary();
       setStatusMsg(
         result.disposition === "trash"
@@ -865,7 +900,7 @@ export default function Library({
             className={"btn-quiet queue-toggle-btn" + (queueOpen ? " is-open" : "")}
             onClick={() => setQueueOpen(!queueOpen)}
             aria-pressed={queueOpen}
-            title={queueOpen ? t("Back to the library. The queue keeps its songs and keeps running.") : t("Chart several songs, one after another")}
+            title={queueOpen ? t("Back to the library. The queue keeps its songs and keeps running.") : t("Chart several songs, one after another. Shift-click a song to add it.")}
           >
             {queueOpen ? <I.close /> : queue.running ? <ProgressRing value={queueSummary(queue).percent} /> : <I.queue />}
             <span>{queueOpen ? t("Close queue") : t("Queue")}</span>
@@ -963,14 +998,17 @@ export default function Library({
           onOpen={handleOpen}
           onAddAll={addAllShown}
           canAddAll={filtered.some((song) => !marks.has(song.id))}
+          theme={theme}
         />
       ) : selected && (
         <DetailPanel
           song={selected}
           record={selectedRecord}
+          inQueue={queue.items.some((item) => item.songId === selected.id)}
           key={selected.id}
           theme={theme}
           onOpen={handleOpen}
+          onQueue={queueSong}
           onToggleFavorite={handleToggleFavorite}
           onDeleteProject={handleDeleteProject}
           onExportFinal={handleExportFinal}

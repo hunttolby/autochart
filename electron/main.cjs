@@ -1,12 +1,13 @@
 const { app, BrowserWindow, Menu, ipcMain, dialog, powerSaveBlocker, protocol, screen, shell } = require("electron");
 const { installWindowFit } = require("./windowFit.cjs");
+const { holdCloseForSaves, registerCloseGuardIpc } = require("./closeGuard.cjs");
 const fs = require("fs/promises");
 const fsSync = require("fs");
 const path = require("path");
 const { fileURLToPath } = require("url");
 const libraryStore = require("./libraryStore.cjs");
 const engineManager = require("./engineManager.cjs");
-const { persistGeneratedTake } = require("./generatedTake.cjs");
+const { persistGeneratedTake, songSectionsWanted } = require("./generatedTake.cjs");
 const hardwareProbe = require("./hardwareProbe.cjs");
 const modelManager = require("./modelManager.cjs");
 const settingsStore = require("./settingsStore.cjs");
@@ -20,6 +21,7 @@ const { YtDlpTool } = require("./ytDlpTool.cjs");
 const { YouTubeImporter, registerYouTubeIpc } = require("./youtubeImport.cjs");
 const { resolveFfmpegPath } = require("./ffmpegPath.cjs");
 const { resolveLibrarySavePayload } = require("./libraryPayload.cjs");
+const { mixStemFiles } = require("./stemExport.cjs");
 const { prepareVideoPreview, getVideoPreviewSource } = require("./videoPreview.cjs");
 const {
   MEDIA_SCHEME,
@@ -35,10 +37,15 @@ const {
   waitForReleaseSmokeRenderer,
 } = require("./releaseSmoke.cjs");
 const { resolveNoticePath } = require("./noticePaths.cjs");
+const { windowDecoder } = require("./audioWindow.cjs");
 const appUpdatesModule = require("./appUpdates.cjs");
+const usageCountsModule = require("./usageCounts.cjs");
+const feedbackModule = require("./feedback.cjs");
+const { createLyricsLookup } = require("./lyricsLookup.cjs");
 const fileCapabilities = new FileCapabilityRegistry();
 const releaseSmokePaths = resolveReleaseSmokePaths();
 const releaseSmokeSenderIds = new Set();
+let lyricsLookup = null;
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -67,6 +74,10 @@ function enableNativeWayland() {
   app.commandLine.appendSwitch("ozone-platform", "wayland");
   app.commandLine.appendSwitch("ozone-platform-hint", "wayland");
   app.commandLine.appendSwitch("enable-features", "WaylandWindowDecorations");
+  // Chromium tells the compositor the color space of what it draws, and some
+  // (Hyprland's auto HDR) switch the screen to HDR when such a window goes
+  // fullscreen. The app draws plain sRGB, which compositors assume anyway.
+  app.commandLine.appendSwitch("disable-features", "WaylandWpColorManagerV1");
 
   if (!app.isPackaged) {
     console.log("[electron] Native Wayland enabled via Ozone.");
@@ -222,6 +233,12 @@ function setupWindowSecurity(win) {
     return { action: "deny" };
   });
 
+  // A page that reloads or goes away no longer wants its audio windows.
+  win.webContents.on("did-start-navigation", (details) => {
+    if (details?.isMainFrame && !details.isSameDocument) windowDecoder.cancelAll();
+  });
+  win.webContents.on("destroyed", () => windowDecoder.cancelAll());
+
   win.webContents.on("will-navigate", (event, url) => {
     if (isAllowedNavigationUrl(url)) return;
     event.preventDefault();
@@ -229,9 +246,14 @@ function setupWindowSecurity(win) {
   });
 
   const session = win.webContents.session;
-  session.setPermissionCheckHandler(() => false);
-  session.setPermissionRequestHandler((_webContents, _permission, callback) => {
-    callback(false);
+  // Play mode reads drum kits over Web MIDI (notes only, never SysEx). That is
+  // the one permission the app's own page gets; everything else is denied.
+  const appMidi = (permission, webContents, url) =>
+    permission === "midi" && isAllowedNavigationUrl(url || webContents?.getURL?.() || "");
+  session.setPermissionCheckHandler((webContents, permission, _origin, details) =>
+    appMidi(permission, webContents, details?.requestingUrl));
+  session.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    callback(appMidi(permission, webContents, details?.requestingUrl));
   });
 }
 
@@ -351,15 +373,39 @@ async function chooseSettingsFolder(key, title, buttonLabel) {
   return { canceled: false, settings: settingsForRenderer(settings) };
 }
 
+// "Check files" bumps this so a scan that asked for a fresh hash doesn't join
+// one that already trusted the digest cache.
+let modelScanGeneration = 0;
+const modelScansInFlight = new Map();
+
+function modelScanKey(settings, manifest, developmentAssetRoot) {
+  return JSON.stringify({
+    settings,
+    engineRoot: manifest?.engineRoot || "",
+    manifestPath: manifest?.manifestPath || "",
+    developmentAssetRoot: developmentAssetRoot || "",
+    generation: modelScanGeneration,
+  });
+}
+
 async function scanModelSetup(settings = null, manifest = null) {
   const resolvedSettings = settings || (await readAppSettings());
   const resolvedManifest = manifest || (await engineManager.loadManifest());
   const hardware = await hardwareProbe.probeHardware(resolvedSettings);
-  return modelManager.scanModelSetup({
-    settings: settingsWithHardwareSelection(resolvedSettings, hardware),
+  const scanSettings = settingsWithHardwareSelection(resolvedSettings, hardware);
+  const developmentAssetRoot = isDev ? resolvedManifest.engineRoot : "";
+  const key = modelScanKey(scanSettings, resolvedManifest, developmentAssetRoot);
+  const existing = modelScansInFlight.get(key);
+  if (existing) return existing;
+  const pending = modelManager.scanModelSetup({
+    settings: scanSettings,
     manifest: resolvedManifest,
-    developmentAssetRoot: isDev ? resolvedManifest.engineRoot : "",
+    developmentAssetRoot,
+  }).finally(() => {
+    if (modelScansInFlight.get(key) === pending) modelScansInFlight.delete(key);
   });
+  modelScansInFlight.set(key, pending);
+  return pending;
 }
 
 function settingsWithHardwareSelection(settings, hardware) {
@@ -415,6 +461,10 @@ async function resolveEnginePayload(event, payload = {}) {
 // ---- app updates (see electron/appUpdates.cjs) ----
 let appUpdates = null;
 let appUpdatesReady = null;
+// Usage counts (electron/usageCounts.cjs): created once Electron is ready.
+let usageCounts = null;
+// In-app feedback (electron/feedback.cjs): created once Electron is ready.
+let feedback = null;
 // Automatic checks run in released builds, never in release smoke runs; a feed
 // override (for testing a staged feed) turns them on in development too.
 const updateFeedOverride = String(process.env.AUTOCHART_UPDATE_FEED_URL || "").trim();
@@ -522,7 +572,12 @@ function registerUpdateHandlers() {
   });
 }
 
+// Projects a generation is running for (count of runs), so a delete can't
+// trash a project mid-run.
+const generatingProjects = new Map();
+
 function registerIpcHandlers() {
+  registerCloseGuardIpc();
   ipcMain.handle(
     RELEASE_SMOKE_CHANNEL,
     createReleaseSmokePingHandler(releaseSmokePaths, releaseSmokeSenderIds)
@@ -555,6 +610,8 @@ function registerIpcHandlers() {
       settingsStore.assertRendererSettingsPatch(patch)
     );
     appUpdates?.setEnabled(settings.checkForUpdates);
+    // The notice answered or the switch flipped: the day counts right away.
+    usageCounts?.onSettingsChanged(settings);
     return settingsForRenderer(settings);
   });
 
@@ -648,7 +705,10 @@ function registerIpcHandlers() {
 
   ipcMain.handle("modelSetup:scan", async (_event, options = {}) => {
     // "Check files" re-verifies every file instead of trusting cached digests.
-    if (options?.fresh) modelManager.clearDigestCache();
+    if (options?.fresh) {
+      modelManager.clearDigestCache();
+      modelScanGeneration += 1;
+    }
     return scanModelSetup();
   });
 
@@ -660,27 +720,12 @@ function registerIpcHandlers() {
         if (!event.sender.isDestroyed?.()) event.sender.send("modelSetup:installEvent", payload);
       },
     };
-    let install = await assetInstaller.installAssets(settings, installOptions);
-    let setup = await scanModelSetup(settings);
-    const fallbackPack = setup?.standardPack;
-    if (
-      settings.effectiveHardwareMode === "cuda" &&
-      setup?.settings?.effectiveHardwareMode === "cpu" &&
-      fallbackPack?.id &&
-      fallbackPack.ready === false &&
-      fallbackPack.id !== install.packId
-    ) {
-      const cudaInstall = install;
-      install = await assetInstaller.installAssets(
-        { ...settings, effectiveHardwareMode: "cpu", selectedRuntimePack: setup.settings.selectedRuntimePack },
-        { ...installOptions, packId: fallbackPack.id }
-      );
-      install = {
-        ...install,
-        fallbackFromPackId: cudaInstall.packId,
-      };
-      setup = await scanModelSetup({ ...settings, effectiveHardwareMode: "cpu" });
-    }
+    const install = await assetInstaller.installAssets(settings, {
+      ...installOptions,
+      isBusy: () => engineManager.hasActiveJobs(),
+    });
+    modelScanGeneration += 1;
+    const setup = await scanModelSetup(settings);
     return { install, setup, settings: settingsForRenderer(setup?.settings || settings) };
   }
 
@@ -688,8 +733,53 @@ function registerIpcHandlers() {
     return installModelPack(event, typeof packId === "string" && packId ? { packId } : {});
   });
 
+  // Removes a part's model and whatever no remaining model needs.
+  ipcMain.handle("modelSetup:remove", async (_event, packId = "") => {
+    const settings = await readRuntimeSettings();
+    const removal = await assetInstaller.removeModelPack(settings, {
+      packId: typeof packId === "string" ? packId : "",
+      isBusy: () => engineManager.hasActiveJobs(),
+    });
+    modelManager.clearDigestCache();
+    modelScanGeneration += 1;
+    const setup = await scanModelSetup(settings);
+    return { removal, setup, settings: settingsForRenderer(setup?.settings || settings) };
+  });
+
+  // Answers instead of throwing, so the reason (offline, busy) reaches the page.
+  ipcMain.handle("lyrics:toRomaji", async (_event, text) => {
+    const { lyricsToRomaji } = require("./jaRomaji.cjs");
+    return lyricsToRomaji(text);
+  });
+  ipcMain.handle("lyrics:request", async (_event, name, params = {}) => {
+    lyricsLookup ||= createLyricsLookup({ version: app.getVersion() });
+    try {
+      return { ok: true, data: await lyricsLookup.request(String(name || ""), params && typeof params === "object" ? params : {}) };
+    } catch (error) {
+      return { ok: false, code: error.code || "failed", message: String(error.message || error), retryAfter: error.retryAfter || 0 };
+    }
+  });
+
   ipcMain.handle("hardware:probe", async () => {
     return hardwareProbe.probeHardware(await readAppSettings());
+  });
+
+  // Renderer counts (edit sessions, timed-lyrics takes): one payload from a
+  // known window, fire and forget; the gate is checked in usageCounts.
+  ipcMain.on("usage:count", (event, payload) => {
+    if (!BrowserWindow.fromWebContents(event.sender)) return;
+    const data = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+    const { event: name, ...fields } = data;
+    usageCounts?.count(String(name || ""), fields);
+  });
+
+  // In-app feedback: one message from a known window. Unlike the counts it
+  // isn't gated by the usage-counts switch — sending it is the person's own
+  // request. electron/feedback.cjs checks the payload and sends it (a dev
+  // build with no endpoint override only logs it).
+  ipcMain.handle("feedback:send", async (event, payload) => {
+    if (!BrowserWindow.fromWebContents(event.sender)) throw new Error("Unknown sender.");
+    return feedback.send(payload);
   });
 
   ipcMain.handle("library:saveSong", async (event, payload) => {
@@ -706,7 +796,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle("library:listSongs", async () => {
-    return libraryStore.listSongSummaries(await libraryContext());
+    return libraryStore.listSongSummaries(await libraryContext(), { coverUrl: mediaAssetUrl });
   });
 
   ipcMain.handle("library:patchSong", async (event, payload) => {
@@ -723,19 +813,25 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle("library:trashProject", async (_event, payload = {}) => {
-    const details = await libraryStore.getProjectDeletionDetails(
-      await libraryContext(),
-      payload.id
-    );
-    if (
-      !payload.expectedPath ||
-      !sameResolvedPath(payload.expectedPath, details.path) ||
-      payload.expectedTitle !== details.title
-    ) {
-      throw new Error("The confirmed project details no longer match the project being deleted.");
+    if (generatingProjects.has(payload.id)) {
+      throw new Error("This song is being charted. Stop it before deleting it.");
     }
-    await shell.trashItem(details.path);
-    return { ok: true, path: details.path, disposition: "trash" };
+    const context = await libraryContext();
+    // After the project's pending saves and exports' snapshots, so none of
+    // them lands half in the trash or brings the folder back.
+    return libraryStore.withProjectWrite(context, payload.id, async () => {
+      const details = await libraryStore.getProjectDeletionDetails(context, payload.id);
+      if (
+        !payload.expectedPath ||
+        !sameResolvedPath(payload.expectedPath, details.path) ||
+        payload.expectedTitle !== details.title
+      ) {
+        throw new Error("The confirmed project details no longer match the project being deleted.");
+      }
+      await shell.trashItem(details.path);
+      libraryStore.forgetSummary(payload.id);
+      return { ok: true, path: details.path, disposition: "trash" };
+    });
   });
 
   ipcMain.handle("library:getAssetUrl", async (_event, { songId, fileName }) => {
@@ -781,6 +877,39 @@ function registerIpcHandlers() {
     }),
     fileCapabilities,
   });
+  // A reopened export made with part stems: its song audio and stem files
+  // (picked with the folder) summed back into the whole song, in a file the
+  // project save then copies in. Files left from earlier opens are cleared.
+  ipcMain.handle("library:mixSongStems", async (event, payload = {}) => {
+    const tokens = Array.isArray(payload.tokens) ? payload.tokens : [];
+    if (tokens.length < 2 || tokens.length > 5) throw new Error("A song and its part stems are required.");
+    const sources = [];
+    for (const token of tokens) {
+      const source = await fileCapabilities.consume(event.sender, token, { purpose: "library:audio" });
+      assertMediaAssetMetadata("audio", source);
+      sources.push(source.path);
+    }
+    const folder = path.join(app.getPath("userData"), "stem-mix");
+    await fs.mkdir(folder, { recursive: true });
+    const folderStat = await fs.lstat(folder);
+    if (!folderStat.isDirectory() || folderStat.isSymbolicLink()) {
+      throw new Error("Autochart's stem mix folder isn't a plain folder.");
+    }
+    for (const name of await fs.readdir(folder)) {
+      const file = path.join(folder, name);
+      const stat = await fs.lstat(file).catch(() => null);
+      if (stat && Date.now() - stat.mtimeMs > 60 * 60 * 1000) await fs.rm(file, { force: true, recursive: true });
+    }
+    const dest = path.join(folder, `song-${require("crypto").randomUUID()}.flac`);
+    try {
+      await mixStemFiles(sources, dest);
+      const capability = await fileCapabilities.register(event.sender, dest, { mime: "audio/flac", purpose: "library:audio" });
+      return { token: capability.token, name: "song.flac", mime: "audio/flac", size: (await fs.stat(dest)).size };
+    } catch (err) {
+      await fs.rm(dest, { force: true });
+      throw err;
+    }
+  });
   ipcMain.handle("library:getAssetSource", async (_event, { songId, fileName }) => {
     const source = await libraryStore.getMediaAssetSource(
       await libraryContext(),
@@ -798,6 +927,14 @@ function registerIpcHandlers() {
       mime: source.mime,
     };
   });
+
+  // An export landed: count it and its takes, from the same record the
+  // export wrote (fire and forget; a failed read counts nothing).
+  function countSongExport(context, songId, format) {
+    libraryStore.getSong(context, songId)
+      .then((record) => usageCounts?.recordExport(record, format))
+      .catch(() => {});
+  }
 
   ipcMain.handle("library:exportSong", async (_event, payload) => {
     const { songId, versionId, albumArt, labels } = normalizeExportPayload(payload);
@@ -819,7 +956,9 @@ function registerIpcHandlers() {
 
     const selectedRoot = await fs.realpath(path.resolve(result.filePaths[0]));
     const dest = strictChildPath(selectedRoot, defaultName);
-    const out = await libraryStore.exportSongToFolder(context, songId, dest, { versionId, albumArt });
+    const settings = await readAppSettings();
+    const out = await libraryStore.exportSongToFolder(context, songId, dest, { versionId, albumArt, exportStems: settings.exportStems === true });
+    countSongExport(context, songId, "folder");
     return {
       canceled: false,
       path: out.path,
@@ -849,7 +988,9 @@ function registerIpcHandlers() {
     if (!exportGrant || exportGrant.id !== grant || exportGrant.sender !== event.sender) {
       throw new Error("Choose the export folder again.");
     }
-    const out = await libraryStore.exportSongIntoFolder(await libraryContext(), songId, exportGrant.folder, exportGrant.taken, { versionId, albumArt });
+    const settings = await readAppSettings();
+    const out = await libraryStore.exportSongIntoFolder(await libraryContext(), songId, exportGrant.folder, exportGrant.taken, { versionId, albumArt, exportStems: settings.exportStems === true });
+    countSongExport(await libraryContext(), songId, "folder");
     return { path: out.path, format: out.format };
   });
 
@@ -866,8 +1007,9 @@ function registerIpcHandlers() {
       await libraryContext(),
       songId,
       settings.cloneHeroLibraryFolder,
-      { versionId, albumArt }
+      { versionId, albumArt, exportStems: settings.exportStems === true }
     );
+    countSongExport(await libraryContext(), songId, "library");
     return {
       path: out.path,
       format: out.format,
@@ -885,77 +1027,115 @@ function registerIpcHandlers() {
       ...modelManager.decorateManifest(manifest, scan),
       preferences: {
         defaultGeneratorId: settings.defaultGeneratorId || "",
+        defaultVocalsGeneratorId: settings.defaultVocalsGeneratorId || "",
         fillInDrafts: settings.fillInDrafts === true,
         liteOfferDeclined: settings.liteOfferDeclined === true,
       },
     };
   });
 
-  ipcMain.handle("engine:generateChart", async (event, payload) => {
+  async function runEngineCommand(
+    event,
+    payload,
+    { command, requireGeneratorId = false, fallbackError, beforeResolve },
+    run
+  ) {
     runtimeSelection.assertSupportedTarget(process.platform, process.arch);
     try {
-      const enginePayload = await resolveEnginePayload(event, payload);
-      const projectId = payload.audio?.kind === "project-asset" ? payload.audio.projectId : null;
-      const projectContext = projectId ? await libraryContext() : null;
-      const settings = await readRuntimeSettings();
-      const loaded = await engineManager.loadManifest();
-      if (!loaded.available) throw new Error(loaded.error || "Autochart engine is unavailable.");
-      const manifest = loaded;
-      const catalog = await modelManager.loadCatalog(manifest);
-      const scan = await scanModelSetup(settings, manifest);
-      const generatorId = enginePayload.generatorId || manifest.generators?.[0]?.id;
-      const setup = modelManager.readinessForCommand(scan, catalog, generatorId, {
-        command: "generate",
-        generation: enginePayload.generation,
-      });
-      if (!setup?.ready) {
-        throw new Error(setup?.message || modelManager.generatorFailureMessage(generatorId, scan));
-      }
-      const result = await engineManager.generateChart(
-        userDataPath(),
-        event.sender,
-        enginePayload,
-        { settings }
-      );
-      const saved = projectId
-        ? await persistGeneratedTake(projectContext, projectId, result, payload)
-        : result;
-      if (saved.savedVersion && !event.sender.isDestroyed()) {
-        event.sender.send("engine:jobEvent", { type: "project_saved", jobId: saved.jobId, projectId });
-      }
-      return saved;
-    } catch (err) {
-      throw new Error(err.message || "Chart generation failed.");
-    }
-  });
-
-  // Inpaint: new notes for picked bars of a take. Nothing is saved here;
-  // the edit screen puts the notes in its draft.
-  ipcMain.handle("engine:inpaintChart", async (event, payload) => {
-    runtimeSelection.assertSupportedTarget(process.platform, process.arch);
-    try {
-      if (!payload?.inpaint) throw new Error("Inpaint needs bars to rewrite.");
+      if (beforeResolve) beforeResolve(payload);
       const enginePayload = await resolveEnginePayload(event, payload);
       const settings = await readRuntimeSettings();
       const manifest = await engineManager.loadManifest();
       if (!manifest.available) throw new Error(manifest.error || "Autochart engine is unavailable.");
       const catalog = await modelManager.loadCatalog(manifest);
       const scan = await scanModelSetup(settings, manifest);
-      const generatorId = enginePayload.generatorId;
+      const generatorId = requireGeneratorId
+        ? enginePayload.generatorId
+        : enginePayload.generatorId || manifest.generators?.[0]?.id;
       const setup = modelManager.readinessForCommand(scan, catalog, generatorId, {
-        command: "generate",
-        generation: enginePayload.generation,
+        command,
+        ...(command === "generate" ? { generation: enginePayload.generation } : {}),
       });
       if (!setup?.ready) {
         throw new Error(setup?.message || modelManager.generatorFailureMessage(generatorId, scan));
       }
-      const result = await engineManager.generateChart(userDataPath(), event.sender, enginePayload, { settings });
-      if (result.status !== "completed") return { jobId: result.jobId, status: result.status };
-      return { jobId: result.jobId, status: result.status, chartText: result.chartText, inpaint: result.inpaint };
+      return await run({ enginePayload, settings });
     } catch (err) {
-      throw new Error(err.message || "Inpaint failed.");
+      throw new Error(err.message || fallbackError);
     }
-  });
+  }
+
+  ipcMain.handle("engine:generateChart", (event, payload) =>
+    runEngineCommand(
+      event,
+      payload,
+      { command: "generate", fallbackError: "Chart generation failed." },
+      async ({ enginePayload, settings }) => {
+        const projectId = payload.audio?.kind === "project-asset" ? payload.audio.projectId : null;
+        const projectContext = projectId ? await libraryContext() : null;
+        if (projectId) generatingProjects.set(projectId, (generatingProjects.get(projectId) || 0) + 1);
+        let saved;
+        try {
+          const songSections = projectId ? await songSectionsWanted(projectContext, projectId, payload) : false;
+          const result = await engineManager.generateChart(userDataPath(), event.sender, { ...enginePayload, songSections }, { settings });
+          saved = projectId
+            ? await persistGeneratedTake(projectContext, projectId, result, payload)
+            : result;
+        } finally {
+          if (projectId) {
+            const left = generatingProjects.get(projectId) - 1;
+            if (left > 0) generatingProjects.set(projectId, left);
+            else generatingProjects.delete(projectId);
+          }
+        }
+        if (saved.savedVersion && !event.sender.isDestroyed()) {
+          event.sender.send("engine:jobEvent", { type: "project_saved", jobId: saved.jobId, projectId });
+        }
+        return saved;
+      }
+    )
+  );
+
+  // Inpaint: new notes for picked bars of a take. Nothing is saved here;
+  // the edit screen puts the notes in its draft.
+  ipcMain.handle("engine:inpaintChart", (event, payload) =>
+    runEngineCommand(
+      event,
+      payload,
+      {
+        command: "generate",
+        requireGeneratorId: true,
+        fallbackError: "Inpaint failed.",
+        beforeResolve: (raw) => {
+          if (!raw?.inpaint) throw new Error("Inpaint needs bars to rewrite.");
+        },
+      },
+      async ({ enginePayload, settings }) => {
+        const result = await engineManager.generateChart(userDataPath(), event.sender, enginePayload, { settings });
+        if (result.status !== "completed") return { jobId: result.jobId, status: result.status };
+        return { jobId: result.jobId, status: result.status, chartText: result.chartText, inpaint: result.inpaint };
+      }
+    )
+  );
+
+  // Word by word: an LRC's timed lines aligned to the song's vocal.
+  // Nothing is saved here; the Lyrics tab makes its take from the times.
+  ipcMain.handle("engine:alignLyrics", (event, payload) =>
+    runEngineCommand(
+      event,
+      payload,
+      {
+        command: "align-lyrics",
+        requireGeneratorId: true,
+        fallbackError: "Matching the singing failed.",
+        beforeResolve: (raw) => {
+          if (!raw?.alignLyrics) throw new Error("Matching needs lyrics with times.");
+        },
+      },
+      async ({ enginePayload, settings }) =>
+        engineManager.alignLyrics(userDataPath(), event.sender, enginePayload, { settings })
+    )
+  );
 
   let queueSleepBlock = null;
   ipcMain.handle("engine:keepAwake", (_event, on) => {
@@ -970,33 +1150,15 @@ function registerIpcHandlers() {
     return engineManager.cancelJob(payload?.jobId, event.sender);
   });
 
-  ipcMain.handle("engine:prepareDemucs", async (event, payload) => {
-    runtimeSelection.assertSupportedTarget(process.platform, process.arch);
-    try {
-      const enginePayload = await resolveEnginePayload(event, payload);
-      const settings = await readRuntimeSettings();
-      const loaded = await engineManager.loadManifest();
-      if (!loaded.available) throw new Error(loaded.error || "Autochart engine is unavailable.");
-      const manifest = loaded;
-      const catalog = await modelManager.loadCatalog(manifest);
-      const scan = await scanModelSetup(settings, manifest);
-      const generatorId = enginePayload.generatorId || manifest.generators?.[0]?.id;
-      const setup = modelManager.readinessForCommand(scan, catalog, generatorId, {
-        command: "prepare-demucs",
-      });
-      if (!setup?.ready) {
-        throw new Error(setup?.message || modelManager.generatorFailureMessage(generatorId, scan));
-      }
-      return await engineManager.prepareDemucs(
-        userDataPath(),
-        event.sender,
-        enginePayload,
-        { settings }
-      );
-    } catch (err) {
-      throw new Error(err.message || "Demucs preparation failed.");
-    }
-  });
+  ipcMain.handle("engine:prepareDemucs", (event, payload) =>
+    runEngineCommand(
+      event,
+      payload,
+      { command: "prepare-demucs", fallbackError: "Demucs preparation failed." },
+      ({ enginePayload, settings }) =>
+        engineManager.prepareDemucs(userDataPath(), event.sender, enginePayload, { settings })
+    )
+  );
 
   ipcMain.handle("engine:seedSeparation", async (event, payload = {}) => {
     const enginePayload = await resolveEnginePayload(event, payload);
@@ -1019,7 +1181,81 @@ function registerIpcHandlers() {
       throw new Error(err.message || "Could not read Demucs stem.");
     }
   });
+
+  // A Range-capable autochart-media://cache/... URL for an engine cache file
+  // (cached padded lead-in audio), validated against the canonical cache
+  // roots like readDemucsStem, so long takes stream instead of crossing IPC
+  // as a raw ArrayBuffer. Also reports the file's size and name.
+  ipcMain.handle("engine:engineCacheUrl", async (_event, payload = {}) => {
+    try {
+      const settings = await readAppSettings();
+      await prepareCacheDirectory(settings);
+      return await engineManager.engineCacheUrl(
+        userDataPath(),
+        payload.path || payload.stemPath,
+        { settings }
+      );
+    } catch (err) {
+      throw new Error(err.message || "Could not stream engine cache audio.");
+    }
+  });
+
+  // Decodes a time window of a project's audio (or an engine-cache audio
+  // file) to stereo float32 at 44,100 Hz with the bundled FFmpeg, for live
+  // stem playback on streaming (long) songs. The source is resolved with the
+  // same boundary rules as the media/cache handlers: a declared project
+  // asset, or a file inside the canonical engine cache roots — never an
+  // arbitrary path from the renderer.
+  async function resolveAudioWindowSource(source = {}) {
+    const kind = String(source.kind || "");
+    if (kind === "project-asset") {
+      const projectId = String(source.projectId || "");
+      const fileName = String(source.fileName || "");
+      if (!projectId || !fileName) throw new Error("A project audio asset is required.");
+      const asset = await libraryStore.getMediaAssetSource(await libraryContext(), projectId, fileName, "audio");
+      return { scope: `project:${asset.path}`, path: asset.path };
+    }
+    if (kind === "engine-cache") {
+      const settings = await readAppSettings();
+      await prepareCacheDirectory(settings);
+      const { canonicalFile } = await engineManager.resolveEngineCacheFile(
+        userDataPath(),
+        String(source.path || ""),
+        { settings },
+        "Engine cache audio"
+      );
+      return { scope: `cache:${canonicalFile}`, path: canonicalFile };
+    }
+    throw new Error("Unknown audio window source.");
+  }
+
+  ipcMain.handle("engine:decodeAudioWindow", async (_event, payload = {}) => {
+    try {
+      const resolved = await resolveAudioWindowSource(payload.source || {});
+      const buf = await windowDecoder.decode(resolved.scope, resolved.path, payload.startSeconds, payload.durationSeconds);
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    } catch (err) {
+      throw new Error(err.message || "Could not decode the audio window.");
+    }
+  });
+
+  // Kills the queued and running window decodes of one source that fall
+  // outside the keep ranges (seconds), so a seek supersedes stale windows.
+  ipcMain.handle("engine:cancelAudioWindows", async (_event, payload = {}) => {
+    try {
+      const resolved = await resolveAudioWindowSource(payload.source || {});
+      const keep = Array.isArray(payload.keep) ? payload.keep : [];
+      windowDecoder.cancel(resolved.scope, keep);
+      return { ok: true };
+    } catch (err) {
+      throw new Error(err.message || "Could not cancel audio windows.");
+    }
+  });
 }
+
+// Set while a quit runs: each window's close holds for its saves
+// (closeGuard.cjs), then quits the app again.
+let quitRequested = false;
 
 function createWindow() {
   const iconPath = resolveAppIconPath();
@@ -1045,7 +1281,13 @@ function createWindow() {
     },
   });
 
-  win.once("ready-to-show", () => win.show());
+  // On Wayland a hidden window never paints, so ready-to-show can wait
+  // forever; the page finishing its load shows it too.
+  const reveal = () => {
+    if (!win.isDestroyed() && !win.isVisible()) win.show();
+  };
+  win.once("ready-to-show", reveal);
+  win.webContents.once("did-finish-load", reveal);
 
   const sendFullscreenState = () => {
     if (!win.isDestroyed()) {
@@ -1056,6 +1298,11 @@ function createWindow() {
   win.on("leave-full-screen", sendFullscreenState);
 
   setupWindowSecurity(win);
+  holdCloseForSaves(win, {
+    waitForWrites: () => libraryStore.waitForProjectWrites(),
+    isQuitting: () => quitRequested,
+    quit: () => app.quit(),
+  });
 
   installWindowFit(win);
 
@@ -1089,6 +1336,13 @@ function registerMediaProtocol() {
       getPreviewSource: getVideoPreviewSource,
       getSource: async (songId, fileName) =>
         libraryStore.getMediaAssetSource(await libraryContext(), songId, fileName),
+      // Engine cache media (cached padded analysis audio, Demucs stems) gets
+      // the same Range-capable streaming as project assets, resolved against
+      // the canonical engine cache roots with the readDemucsStem boundary.
+      getCacheSource: async (relPath) =>
+        engineManager.engineCacheMediaSource(userDataPath(), relPath, {
+          settings: await readAppSettings(),
+        }),
     })
   );
 }
@@ -1123,16 +1377,37 @@ async function writeReleaseSmokeReadyMarker(win) {
 
 if (hasSingleInstanceLock) {
   app.whenReady().then(() => {
+    modelManager.setDigestCacheFile(path.join(userDataPath(), "model-digest-cache.json"));
     setupApplicationMenu();
     registerIpcHandlers();
     registerUpdateHandlers();
     startAppUpdates();
+    // Usage counts start with the app; their gate reads the settings fresh
+    // each time, so nothing goes out before the notice was answered.
+    usageCounts = usageCountsModule.createUsageCounts({
+      readSettings: readStoredSettings,
+      userDataPath: userDataPath(),
+      releaseSmoke: Boolean(releaseSmokePaths),
+    });
+    usageCountsModule.setActive(usageCounts);
+    usageCounts.start();
+    feedback = feedbackModule.createFeedback();
+    feedbackModule.setActive(feedback);
     registerMediaProtocol();
     createWindow();
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
       else focusPrimaryWindow();
     });
+  });
+
+  // Quitting closes each window, which holds for its saves (see
+  // holdCloseForSaves) and quits again once they land. A run still going ends
+  // with the app: its engine child is killed instead of outliving it.
+  app.on("before-quit", () => {
+    quitRequested = true;
+    windowDecoder.cancelAll();
+    engineManager.cancelAllJobs();
   });
 
   app.on("window-all-closed", () => {

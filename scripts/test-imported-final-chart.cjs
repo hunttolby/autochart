@@ -12,7 +12,7 @@ const { persistGeneratedTake } = require("../electron/generatedTake.cjs");
 (async () => {
   const { inferFinalSlots, buildFinalChartVersion, finalTimingMismatchMessage } = await import("../src/services/finalChart.js");
   const { parseChart } = await import("../src/lib/chart/parseChart.js");
-  const { playableVersionsFromRecord } = await import("../src/services/songLibrary.js");
+  const { playableVersionsFromRecord, readVersionsFromRecord, versionsForSave } = await import("../src/services/songLibrary.js");
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "autochart-imported-final-"));
   const context = { userDataPath: root, projectsFolder: path.join(root, "projects") };
   try {
@@ -31,12 +31,34 @@ const { persistGeneratedTake } = require("../electron/generatedTake.cjs");
       // Take refreshes need only chart data. No audio file, browser storage, or
       // media bridge is available here, as on a chart-only save refresh.
       const playable = playableVersionsFromRecord({ id: "takes-only", schemaVersion: 2, versions });
-      assert.deepEqual(playable.map(version => version.id), ["original", "easy"]);
+      // A take whose chart can't be read never shows, but a save made from
+      // what shows keeps it in song.json.
+      if (resolution === 192) {
+        const unreadable = { id: "unreadable", source: "generated", settings: { difficulty: "hard" }, chart: { text: 42 } };
+        const split = readVersionsFromRecord({ id: "with-broken", schemaVersion: 2, versions: [...versions, unreadable] });
+        assert.deepEqual(split.unplayable.map(version => version.id), ["unreadable"]);
+        assert(!split.playable.some(version => version.id === "unreadable"));
+        const saved = versionsForSave(split.playable.filter(version => version.id !== "easy"), split.unplayable);
+        assert.deepEqual(saved.map(version => version.id), ["original", "unreadable"],
+          "a removed take goes, the imported guitar takes aren't saved, the unreadable one stays");
+        assert(saved.every(version => !("track" in version)));
+      }
+      // The imported chart plays whole, and as one guitar take per charted
+      // difficulty, each playing its own.
+      assert.deepEqual(playable.map(version => version.id), ["original", "guitar_imported_hard", "guitar_imported_expert", "easy"]);
       assert.equal(playable[0].track.notes[0].tick, resolution);
-      assert.equal(playable[1].difficulty, "easy");
-      assert.equal(playable[1].track.notes.length, 1);
+      assert.equal(playable[1].difficulty, "hard");
+      assert.equal(playable[1].track.notes[0].tick, resolution * 2);
+      assert.equal(playable[2].difficulty, "expert");
+      assert.equal(playable[2].track.notes[0].tick, resolution);
+      assert.equal(playable[3].difficulty, "easy");
+      assert.equal(playable[3].track.notes.length, 1);
       const slots = inferFinalSlots(versions);
-      assert.deepEqual(slots, { easy: "easy", medium: "", hard: "original", expert: "original" });
+      assert.deepEqual(slots, { easy: "easy", medium: "", hard: "guitar_imported_hard", expert: "guitar_imported_expert" });
+      // Older projects put the whole chart in each slot: those slots get that
+      // difficulty's take, or nothing when the chart has none.
+      const legacySlots = buildFinalChartVersion({ versions, slots: { easy: "easy", medium: "original", hard: "original", expert: "original" } }).slots;
+      assert.deepEqual(legacySlots, slots);
       const final = buildFinalChartVersion({ versions, slots }).finalVersion;
       const parsed = parseChart(final.chart.text);
       assert.equal(parsed.song.name, "Human chart");
@@ -84,7 +106,9 @@ const { persistGeneratedTake } = require("../electron/generatedTake.cjs");
     const easy = writeChartText([[0, 1, 0]], { difficulty: "easy", syncLines: ["0 = B 120000"] }).text;
     await persistGeneratedTake(context, "legacy", { status: "completed", jobId: "legacy_take", chartText: easy }, { difficulty: "easy" });
     const legacy = await library.getSong(context, "legacy");
-    assert.ok(legacy.versions.some(version => version.id === legacy.arrangements[0].slots.expert));
+    assert.equal(legacy.arrangements[0].slots.expert, "guitar_imported_expert");
+    assert.ok(legacy.versions.some(version => version.source === "imported-chart"), "the imported chart its take comes from is saved");
+    assert.ok(legacy.versions.every(version => !version.importedFrom), "imported guitar takes aren't saved");
     const legacyImported = legacy.versions.find(version => version.source === "imported-chart");
     assert.equal(legacyImported.settings.generation, undefined, "imported take must not carry the latest run's settings");
     assert.equal(legacyImported.settings.difficulty, "expert");
@@ -106,9 +130,77 @@ const { persistGeneratedTake } = require("../electron/generatedTake.cjs");
         arrangements: explicit ? [{ id: "arr_final", slots: { expert: "original" } }] : [],
       } });
       const saved = await persistGeneratedTake(context, id, { status: "completed", jobId: id, chartText: expert }, { difficulty: "expert" });
-      assert.equal((await library.getSong(context, id)).arrangements[0].slots.expert,
-        explicit ? "original" : saved.savedVersion.id,
-        "imported defaults must not hide a new take, and explicit assignments must survive");
+      // A new take of a difficulty the imported chart has (a Library queue run)
+      // keeps the imported one in the slot, saved or seeded.
+      const after = await library.getSong(context, id);
+      assert.equal(after.arrangements[0].slots.expert, "guitar_imported_expert", "the imported difficulty stays in its slot");
+      assert.ok(after.versions.some((version) => version.id === saved.savedVersion.id), "the new take is saved");
+      // A take asked for to be played takes the slot.
+      const played = await persistGeneratedTake(context, id, { status: "completed", jobId: `${id}_played`, chartText: expert }, { difficulty: "expert", replaceFinal: true });
+      assert.equal((await library.getSong(context, id)).arrangements[0].slots.expert, played.savedVersion.id);
+    }
+    // A drums or bass run keeps the song's other imported difficulties in
+    // their slots; a difficulty whose section is empty isn't imported.
+    {
+      const withParts = expert + "[ExpertDrums]\n{\n  0 = N 0 0\n}\n[HardDrums]\n{\n  0 = N 1 0\n}\n" +
+        "[ExpertDoubleBass]\n{\n}\n[HardDoubleBass]\n{\n  0 = N 2 0\n}\n";
+      await library.saveSong(context, { record: { id: "parts", source: "imported-chart", meta: {}, settings: {},
+        chart: { text: withParts }, versions: [{ id: "original", source: "imported-chart", chart: { text: withParts } }] } });
+      const drumText = withParts.replace(/\[ExpertDrums\][^}]*}/, "[EasyDrums]\n{\n  0 = N 2 0\n}");
+      const drums = await persistGeneratedTake(context, "parts", { status: "completed", jobId: "drums_easy", chartText: drumText }, { difficulty: "easy", part: "drums" });
+      const bass = await persistGeneratedTake(context, "parts", { status: "completed", jobId: "bass_expert", chartText: withParts }, { difficulty: "expert", part: "bass" });
+      const parts = (await library.getSong(context, "parts")).parts;
+      assert.deepEqual(parts.drums.slots, { easy: drums.savedVersion.id, medium: "", hard: "drums_imported_hard", expert: "drums_imported_expert" });
+      assert.deepEqual(parts.bass.slots, { easy: "", medium: "", hard: "bass_imported_hard", expert: bass.savedVersion.id }, "an empty Expert section leaves the slot to the new take");
+    }
+    // Guitar slots the user emptied stay empty: a new guitar take fills only
+    // its own, and the final chart doesn't pick guitar again on its own.
+    {
+      const { finalSlotsFromRecord } = await import("../src/services/finalChart.js");
+      const twoDifficulties = `${expert}[HardSingle]\n{\n  0 = N 1 0\n}\n`;
+      const original = { id: "original", source: "imported-chart", chart: { text: twoDifficulties }, settings: { difficulty: "expert" } };
+      const emptied = { easy: "", medium: "", hard: "", expert: "" };
+      await library.saveSong(context, { record: { id: "emptied", source: "imported-chart", meta: {}, settings: {},
+        chart: { text: twoDifficulties }, versions: [original], arrangements: [{ id: "arr_final", slots: emptied }] } });
+      const easyTake = await persistGeneratedTake(context, "emptied", { status: "completed", jobId: "emptied_easy", chartText: easy }, { difficulty: "easy" });
+      const after = await library.getSong(context, "emptied");
+      assert.deepEqual(after.arrangements[0].slots, { ...emptied, easy: easyTake.savedVersion.id }, "a new take doesn't bring emptied imported difficulties back");
+      assert.deepEqual(finalSlotsFromRecord({ arrangements: [{ id: "arr_final", slots: emptied }] }, [original]), emptied, "emptied guitar slots stay empty");
+      assert.equal(finalSlotsFromRecord({}, [original]).expert, "guitar_imported_expert", "a song with no saved slots gets its imported difficulties");
+      assert.equal(finalSlotsFromRecord({ arrangements: [{ id: "arr_final", slots: { expert: "gone" } }] }, [original]).expert, "guitar_imported_expert",
+        "slots whose takes are all gone are picked again");
+    }
+    // A vocals run that hears nothing keeps its take out of the slots; one
+    // that hears singing fills them. A take's length is the audio the run heard.
+    {
+      await library.saveSong(context, { record: { id: "vocals", source: "audio", meta: {}, settings: {}, chart: { text: "" }, versions: [] } });
+      const lines = (notes) => [{ id: "lead", notes, phrases: notes.length ? [[0, 400]] : [], percussion: [], star: [] }];
+      const vocalsRun = (jobId, notes) => ({
+        status: "completed", jobId, chartText: expert,
+        report: { vocals: { format: 1, resolution: 192, offset: 0, sync: { bpms: [{ tick: 0, bpm: 120 }] }, lines: lines(notes) }, timing: { audioDuration: 42.5 } },
+      });
+      const silent = await persistGeneratedTake(context, "vocals", vocalsRun("vocals_silent", []), { difficulty: "expert", part: "vocals" });
+      let saved = await library.getSong(context, "vocals");
+      assert.equal(saved.parts.vocals.takes.length, 1, "the silent take is kept");
+      assert.deepEqual(saved.parts.vocals.slots, { easy: "", medium: "", hard: "", expert: "" }, "but fills no slot");
+      assert.equal(silent.savedVersion.meta.durationSec, 42.5, "a take's length comes from the run");
+      assert.equal(saved.meta.durationSec, 42.5, "and gives the song its length");
+      const sung = await persistGeneratedTake(context, "vocals", vocalsRun("vocals_sung", [[0, 96, 60, "la"]]), { difficulty: "expert", part: "vocals" });
+      saved = await library.getSong(context, "vocals");
+      assert.deepEqual(Object.values(saved.parts.vocals.slots), Array(4).fill(sung.savedVersion.id), "a take with notes fills every slot");
+    }
+    // The final chart lists each track's lines in tick order (some charts put
+    // solo markers before the notes, and YARG refuses those).
+    {
+      const { sortTrackLines } = require("../shared/chartWriter.js");
+      const unordered = expert.replace("[ExpertSingle]\n{\n", '[ExpertSingle]\n{\n  192 = E solo\n  384 = E soloend\n');
+      assert.notEqual(unordered, expert);
+      const imported = { id: "unordered", source: "imported-chart", chart: { text: unordered }, settings: { difficulty: "expert" } };
+      const { finalVersion } = buildFinalChartVersion({ versions: [imported], slots: { expert: "guitar_imported_expert" } });
+      const ticks = (text) => text.split("[ExpertSingle]")[1].split("}")[0].split("\n").map((line) => line.match(/^\s*(\d+)\s*=/)?.[1]).filter(Boolean).map(Number);
+      assert.ok(ticks(unordered).some((tick, k, all) => k && all[k - 1] > tick), "the fixture is out of order");
+      assert.deepEqual(ticks(finalVersion.chart.text), [...ticks(unordered)].sort((a, b) => a - b), "the final chart's track is in tick order");
+      assert.equal(sortTrackLines(expert), expert, "a chart in order is left as it is");
     }
     // The Library's project list carries no chart text, but still sees that an
     // older-timing take can't share a final chart with a new one.
@@ -132,6 +224,57 @@ const { persistGeneratedTake } = require("../electron/generatedTake.cjs");
       const same = migrateRecord({ ...listed, versions: listed.versions.map((version) => ({ ...version, chart: { ...version.chart, timingKey: "k" } })) });
       assert.equal(finalValidationMessage(buildFinalSlotVersions(finalSlotsFromRecord(same, same.versions), same.versions)), "");
     }
+    // The Library's listing leaves the charts, parts and stems out; what it shows must match the full project.
+    {
+      const { migrateRecord } = await import("../src/services/songSchema.js");
+      const { finalSlotsFromRecord, buildFinalSlotVersions, finalValidationMessage } = await import("../src/services/finalChart.js");
+      const { isGuitarTake, withImportedGuitarTakes } = await import("../shared/finalSlots.js");
+      const { exportsWithoutGuitar, partFinalSlots, partTakeCount } = await import("../shared/partTracks.js");
+      const { separatedStemSets } = await import("../shared/librarySummary.js");
+      const { takeTitle } = await import("../src/pages/generate/takeNames.js");
+      await library.saveSong(context, { record: { id: "stems", source: "generated", meta: {}, settings: {}, chart: { text: "" },
+        versions: [{ id: "g", source: "generated", chart: { text: expert }, settings: { difficulty: "expert" } }],
+        sourceArtifacts: { demucs: { items: [
+          { id: "htdemucs", stems: { vocals: { path: "/x/vocals.ogg" } }, stemSets: { htdemucs_6s: {} } },
+          { id: "padded", sourceVariantKey: "lead-in:2000", stemSets: { other: {} } },
+        ] } },
+      } });
+      const view = (record) => {
+        const versions = record.versions.filter((version) => version.id !== "final_chart");
+        const slots = finalSlotsFromRecord(record, withImportedGuitarTakes(versions));
+        const slotVersions = buildFinalSlotVersions(slots, versions);
+        return {
+          takes: withImportedGuitarTakes(record.versions).filter(isGuitarTake).length + partTakeCount(record),
+          parts: partFinalSlots(record),
+          withoutGuitar: exportsWithoutGuitar(record),
+          slots,
+          slotIds: Object.fromEntries(Object.entries(slotVersions).map(([difficulty, version]) => [difficulty, version?.id || ""])),
+          issue: finalValidationMessage(slotVersions),
+          stems: separatedStemSets(record),
+          titles: withImportedGuitarTakes(versions).map((version) => takeTitle(version)),
+          variants: versions.map((version) => [version.meta.sourceVariantKey, version.meta.leadInSilenceMs, version.meta.noteCount]),
+        };
+      };
+      const listing = await library.listSongSummaries(context);
+      assert(listing.length >= 8, "the listing has every project");
+      for (const summary of listing) {
+        assert(!summary.parts && !summary.sourceArtifacts, `${summary.id}: the listing leaves parts and stems out`);
+        assert(summary.versions.every((version) => !version.chart?.text), `${summary.id}: the listing leaves the charts out`);
+        // Listings, as before, read song.json alone, not the chart file beside it.
+        const { text, ...chart } = (await library.getSong(context, summary.id)).chart || {};
+        const full = migrateRecord({ ...(await library.getSong(context, summary.id)), chart });
+        assert.deepEqual(view(migrateRecord(summary)), view(full), `${summary.id}: the listing reads as the project`);
+      }
+      assert.deepEqual(separatedStemSets(migrateRecord(listing.find((record) => record.id === "stems"))), ["htdemucs_6s", "htdemucs"]);
+      await assert.rejects(library.saveSong(context, { record: migrateRecord(listing.find((record) => record.id === "parts")) }), /listing/);
+      // Kept while song.json is unchanged, read again once it's saved.
+      assert.deepEqual(await library.listSongSummaries(context), listing);
+      await library.patchSong(context, { record: { id: "stems", meta: { title: "Renamed" } } });
+      assert.equal((await library.listSongSummaries(context)).find((record) => record.id === "stems").meta.title, "Renamed");
+      const art = await library.listSongSummaries(context, { coverUrl: (id, name, revision) => `${id}/${name}/${revision}` });
+      assert(art.every((record) => !record.coverUrl), "no album art, no cover URL");
+    }
+
     console.log("imported final chart: native timing, difficulty sections, saved slots, and legacy records passed");
   } finally {
     await fs.rm(root, { recursive: true, force: true });

@@ -61,6 +61,36 @@ export function markStarNotes(notes, phrases) {
   return notes;
 }
 
+// Marks each drum note (in place) with `fill` = inside a drum fill, and the
+// last note in it with `fillEnd`: a fill holds its end tick, and that note is
+// the one that activates star power. Each fill gets `lane`, the pad that
+// note is on (its rightmost; null for a kick alone), which the highway's
+// lead-up runs down; the note keeps it as `fillLane`, the one pad of it that
+// is marked (the Edit tab marks the same one). Notes must be time-sorted; fills ({ start, end })
+// start-sorted.
+export function markFillNotes(notes, fills) {
+  for (const note of notes) {
+    note.fill = false;
+    note.fillEnd = false;
+    note.fillLane = null;
+  }
+  let first = 0;
+  for (const fill of fills) {
+    while (first < notes.length && notes[first].time < fill.start) first++;
+    let last = null;
+    for (let i = first; i < notes.length && notes[i].time <= fill.end; i++) {
+      notes[i].fill = true;
+      last = notes[i];
+    }
+    fill.lane = null;
+    if (last) {
+      last.fillEnd = true;
+      if (last.frets?.length) fill.lane = last.fillLane = Math.max(...last.frets);
+    }
+  }
+  return notes;
+}
+
 function makeLyricPhrase(start, end, words) {
   if (!words.length) return null;
   const phraseStart = Number.isFinite(start) ? start : words[0].time;
@@ -83,6 +113,24 @@ function makeLyricPhrase(start, end, words) {
     text: line,
     words: displayWords,
   };
+}
+
+// A vocals take's lead as lyric phrases for the line over the highway, in
+// the take's own chart seconds. A word's syllables run together.
+export function vocalLyricPhrases(vocalTrack) {
+  const out = [];
+  for (const phrase of vocalTrack?.vocals?.lead?.phrases || []) {
+    const words = (phrase.syllables || []).map((syllable) => ({
+      tick: syllable.time,
+      time: syllable.time,
+      text: syllable.text,
+      joinNext: syllable.joinNext,
+    }));
+    if (!words.length) continue;
+    const text = words.map((word, i) => (i > 0 && !words[i - 1].joinNext ? " " : "") + word.text).join("");
+    out.push({ start: phrase.start, end: Math.max(phrase.end, words[words.length - 1].time + 0.35), text, words });
+  }
+  return out;
 }
 
 function lyricText(rawText) {

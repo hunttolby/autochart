@@ -17,6 +17,7 @@
 
 import { createSession, sessionDevice, tensor, runSession } from "./runtime.mjs";
 import { graphPath } from "./runtime.mjs";
+import { runChunkedMelGraph } from "./buildBeatMel.mjs";
 
 const DEFAULTS = {
   sampleRate: 22050,
@@ -584,15 +585,14 @@ async function detectBeats(signalMono22050, manifest, sessions, orch, {
     throw new Error(`detectBeats: signal must be 22050 Hz mono; sampleRate=${resolved.sampleRate}`);
   }
 
-  // 1) Run the mel frontend on the full mono signal.
+  // 1) Run the mel frontend on the full mono signal (chunked on very long audio).
   const wav = signalMono22050;
-  const wavT = tensor("float32", wav, [wav.length]);
   if (log) log("beat: mel spectrogram over full signal...");
-  const melOut = await runSession(sessions.mel, { wav: wavT });
-  const melRaw = await melOut.logmel.getData(true); // Float32Array length N*128
-  const melDims = melOut.logmel.dims;
-  const N = melDims[melDims.length - 2];
-  const nMels = melDims[melDims.length - 1];
+  const { mel: melRaw, nFrames: N, nMels } = await runChunkedMelGraph(sessions.mel, wav, {
+    outName: "logmel",
+    layout: "TM",
+    hop: Math.round(resolved.sampleRate / resolved.fps),
+  });
   if (nMels !== 128) throw new Error(`beat mel: expected 128 mel bins, got ${nMels}`);
   if (log) log(`beat: mel frames=${N} hops at fps=${resolved.fps} (~${(N / resolved.fps).toFixed(1)}s)`);
 
@@ -627,7 +627,15 @@ async function detectBeats(signalMono22050, manifest, sessions, orch, {
   const rawDownbeatTimes = postproc.downbeatTimes;
   if (log) log(`beat: postproc -> ${rawBeatTimes.length} raw beats, ${rawDownbeatTimes.length} downbeats`);
 
-  // 6) Smoother (production call order), unless the caller requested raw timing.
+  return finishBeats(rawBeatTimes, rawDownbeatTimes, resolved, { log, smooth, onSmoothingStart, onSmoothingEnd, onSmoothingError });
+}
+
+// Raw beat and downbeat times -> detectBeats' result: the smoothed grid with
+// its lead-in, unless smooth is false. Shared by every beat detector.
+async function finishBeats(rawBeatTimes, rawDownbeatTimes, resolved, {
+  log = null, smooth = true, onSmoothingStart = null, onSmoothingEnd = null, onSmoothingError = null,
+} = {}) {
+  // Smoother (production call order), unless the caller requested raw timing.
   if (rawBeatTimes.length < 2) {
     if (log) log("beat: too few beats to smooth; returning raw");
     return {
@@ -682,6 +690,7 @@ export {
   beatOrchestration,
   loadBeatSessions,
   detectBeats,
+  finishBeats,
   splitPiece,
   aggregatePrediction,
   peakPick,

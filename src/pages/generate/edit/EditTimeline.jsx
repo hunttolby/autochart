@@ -1,45 +1,42 @@
 import { I } from "../../../icons.jsx";
 import EditOverview from "./EditOverview.jsx";
 import PianoRollEditor from "./PianoRollEditor.jsx";
-import EditHelp from "./EditHelp.jsx";
 import { MIN_COMPARE_CHARTS } from "../useGenerateProject.js";
+import { EditToolbar } from "./editFrame.jsx";
+import { usePlayhead } from "./useEditWorkspace.js";
 import { t } from "../../../i18n/index.js";
-
-function fmtTime(seconds) {
-  const s = Math.max(0, Math.floor(seconds || 0));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-}
 
 // The bottom of the Inpaint and Edit tabs, where Generate has its takes
 // deck: transport and song map, then the full-width piano roll.
-export default function EditTimeline({ project, ws }) {
+// `empty`: what to show in place of the roll when another part has no take.
+// `phrasesFrom`: the difficulty whose take gives the final chart its star
+// power and solos, when it isn't the one open here ("" otherwise). `part`:
+// guitar or bass.
+export default function EditTimeline({ project, ws, empty = null, phrasesFrom = "", part = "guitar" }) {
   const { editor, undoEditorChange, redoEditorChange } = project;
+  const playhead = usePlayhead(ws.playhead);
   const doc = ws.doc;
-  if (!doc) return null;
+  if (!doc) return empty ? <section className="edit-timeline" data-keeps-sheets><div className="edit-roll">{empty}</div></section> : null;
   const regen = ws.tab === "regen";
-  const playheadTick = doc.tempoMap.secondsToTick(editor.playhead.time || 0);
+  const playheadTick = doc.tempoMap.secondsToTick(playhead.time);
 
   return (
-    <section className="edit-timeline">
-      <div className="edit-toolbar">
-        {/* Same transport as the Generate tab's, under the stage. */}
-        <div className="edit-transport">
-          <button className="transport-btn" onClick={ws.togglePlay} title={t("Play / pause (Space)")}>
-            {editor.playing ? <><I.pause aria-hidden="true" /> {t("Pause")}</> : <><I.play aria-hidden="true" /> {t("Play")}</>}
-          </button>
-          <button
-            className={"transport-btn ghost edit-loop" + (ws.loopOn && ws.loops.length ? " on" : "")}
-            onClick={ws.toggleLoop}
-            disabled={!ws.canLoop}
-            aria-pressed={Boolean(ws.loopOn && ws.loops.length)}
-            title={ws.canLoop ? t("Loop the area the playhead is in (L)") : t("Select something to loop")}
-          >
-            <I.loop aria-hidden="true" /> {t("Loop")}
-          </button>
-          <span className="transport-time">{fmtTime(editor.playhead.time)}</span>
-        </div>
-
-        <div className="edit-map">
+    <section className="edit-timeline" data-keeps-sheets>
+      <EditToolbar
+        playing={ws.playing}
+        onPlay={ws.togglePlay}
+        loop={{
+          on: Boolean(ws.loopOn && ws.loops.length),
+          onClick: ws.toggleLoop,
+          disabled: !ws.canLoop,
+          title: regen
+            ? (ws.canLoop ? t("Loop the area the playhead is in (L)") : t("Select something to loop"))
+            : ws.loopMarks.length ? t("Loop the marked bars (L)") : t("Loop the area the playhead is in (L)"),
+          label: t("Loop"),
+        }}
+        time={playhead.time}
+        duration={playhead.duration || doc.durationSec}
+        map={(
           <EditOverview
             doc={doc}
             bars={ws.bars}
@@ -56,31 +53,19 @@ export default function EditTimeline({ project, ws }) {
             onScrub={ws.scrub}
             onSection={ws.pickSection}
           />
-          <span className="transport-time">{fmtTime(editor.playhead.duration || doc.durationSec)}</span>
-        </div>
-
-        <div className="edit-view-controls">
-          <div className="edit-zoom">
-            <button onClick={() => ws.rollApiRef.current?.zoom(0.8)} aria-label={t("Zoom out")} title={t("Zoom out (−)")}><I.minus /></button>
-            <button onClick={() => ws.rollApiRef.current?.zoom(1.25)} aria-label={t("Zoom in")} title={t("Zoom in (+)")}><I.plus /></button>
-          </div>
-          <div className="edit-menu-wrap" onPointerDown={(e) => e.stopPropagation()}>
-            <button
-              className="edit-icon-btn"
-              onClick={() => ws.setHelpOpen((v) => !v)}
-              aria-expanded={ws.helpOpen}
-              aria-label={t("Mouse and keys")}
-              title={t("Mouse and keys")}
-            >
-              ?
-            </button>
-            {ws.helpOpen && <EditHelp tab={ws.tab} />}
-          </div>
-          <div className="edit-history">
-            <button onClick={undoEditorChange} disabled={!editor.canUndo} title={t("Undo (Ctrl+Z)")}><I.undo aria-hidden="true" /> {t("Undo")}</button>
-            <button onClick={redoEditorChange} disabled={!editor.canRedo} title={t("Redo (Ctrl+Shift+Z)")}><I.redo aria-hidden="true" /> {t("Redo")}</button>
-          </div>
-          {/* Same button, same corner as the takes deck's. */}
+        )}
+        grid={{ value: ws.snap, onChange: ws.setSnap, resolution: ws.doc?.resolution || 192, title: t("New and moved notes snap to this grid"), disabled: regen }}
+        zoom={{
+          out: () => ws.rollApiRef.current?.zoom(0.8),
+          in: () => ws.rollApiRef.current?.zoom(1.25),
+          outTitle: t("Zoom out (−)"),
+          inTitle: t("Zoom in (+)"),
+        }}
+        history={{ undo: undoEditorChange, redo: redoEditorChange, canUndo: editor.canUndo, canRedo: editor.canRedo }}
+      >
+        {/* Same button, same corner as the takes deck's. A part with no
+            Inpaint has no tries to compare. */}
+        {ws.canInpaint && (
           <button
             className={"deck-compare-btn" + (ws.comparing ? " active" : "")}
             onClick={ws.toggleCompare}
@@ -95,8 +80,8 @@ export default function EditTimeline({ project, ws }) {
           >
             {ws.comparing ? <><I.close /> {t("Comparing")}</> : t("Compare ({count})", { count: ws.compareMarks.length })}
           </button>
-        </div>
-      </div>
+        )}
+      </EditToolbar>
 
       <div className="edit-roll">
         <PianoRollEditor
@@ -114,8 +99,19 @@ export default function EditTimeline({ project, ws }) {
           pending={ws.pending}
           loops={ws.loops}
           activeLoop={ws.activeLoop}
+          loopMarks={ws.loopMarks}
+          onSetLoopMarks={ws.setLoopMarks}
           apiRef={ws.rollApiRef}
           onViewChange={ws.setView}
+          playheadStore={ws.playhead}
+          snap={ws.snap}
+          playing={ws.playing}
+          onSeek={ws.seekTime}
+          phrasesFrom={phrasesFrom}
+          noteKinds={ws.noteKindMap}
+          newType={ws.newType}
+          newNoteKind={ws.newNoteKind}
+          paste={ws.paste && ws.tab === "edit" ? { ...ws.paste, commit: ws.commitPaste, cancel: ws.cancelPaste } : null}
         />
       </div>
     </section>

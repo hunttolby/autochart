@@ -17,14 +17,18 @@ const DEFAULT_SETTINGS = {
   language: "system",
   railCollapsed: false,
   defaultGeneratorId: "",
+  defaultVocalsGeneratorId: "",
   fillInDrafts: false,
   liteOfferDeclined: false,
   keepStems: false,
+  exportStems: false,
   checkForUpdates: true,
   // Browser version: what Export downloads, "sng" or "zip".
   exportFormat: "sng",
   // Browser version: send usage counts (src/web/usageCounts.js).
   shareUsageCounts: true,
+  // Desktop only: the one-time usage counts notice was answered.
+  usageNoticeSeen: false,
   defaults: {},
 };
 
@@ -32,9 +36,27 @@ function hasElectronSettings() {
   return Boolean(electronSettings()?.isAvailable?.());
 }
 
+// Browser storage for the UI's small per-browser values. Reads give the raw
+// string or null; both calls swallow storage that is blocked or missing.
+export function readStored(key) {
+  try {
+    return globalThis.localStorage?.getItem(key) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeStored(key, value) {
+  try {
+    globalThis.localStorage?.setItem(key, value);
+  } catch {
+    // Best-effort: the value still applies for this session.
+  }
+}
+
 function readBrowserSettings() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = readStored(STORAGE_KEY);
     return raw ? { ...DEFAULT_SETTINGS, ...JSON.parse(raw) } : { ...DEFAULT_SETTINGS };
   } catch {
     return { ...DEFAULT_SETTINGS };
@@ -43,11 +65,7 @@ function readBrowserSettings() {
 
 function writeBrowserSettings(settings) {
   const next = { ...DEFAULT_SETTINGS, ...settings };
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // Settings are best-effort in browser preview mode.
-  }
+  writeStored(STORAGE_KEY, JSON.stringify(next));
   return next;
 }
 export async function getAppSettings() {

@@ -10,7 +10,8 @@
 // `doc.touched` lists the ticks changed by hand (sorted). Regenerating bars
 // that hold any asks before replacing them; a regenerate clears its bars.
 
-import { cloneEditorDoc, quantizeTick, snapTicks } from "./chartEditor.js";
+import { cloneEditorDoc, quantizeTick, snapTicks, wholeSpan } from "./chartEditor.js";
+import { annotateNotes } from "../../../highway/noteFlags.js";
 
 const HISTORY_CAP = 100;
 
@@ -31,7 +32,8 @@ function clampLane(lane) {
 }
 
 // Merges notes that share a tick into one chord note, enforcing open/fret
-// exclusivity and lane de-duplication.
+// exclusivity and lane de-duplication. The first note at a tick is the one
+// that stays, with its id and flags.
 function mergeNotesAtSameTick(notes) {
   const byTick = new Map();
   for (const note of notes) {
@@ -43,8 +45,6 @@ function mergeNotesAtSameTick(notes) {
     for (const lane of note.lanes) if (!existing.lanes.includes(lane)) existing.lanes.push(lane);
     existing.sustainsByLane = { ...existing.sustainsByLane, ...note.sustainsByLane };
     existing.open = existing.open || note.open;
-    existing.tap = existing.tap || note.tap;
-    existing.force = existing.force || note.force;
   }
   const out = [];
   for (const note of byTick.values()) {
@@ -74,6 +74,60 @@ function paintGameplayFlag(note, flag, enabled) {
   return note;
 }
 
+// Each note's type as the game plays it, by id: `kind` is "strum", "hopo" or
+// "tap", `natural` whether it would be a HOPO with no flags. Notes are
+// tick-sorted.
+export function noteKinds(notes, resolution = 192) {
+  const shape = (note, flags) => ({ id: note.id, tick: note.tick, frets: note.lanes, open: note.open, force: flags && note.force, tap: flags && note.tap });
+  const plain = annotateNotes(notes.map((note) => shape(note, false)), resolution);
+  const played = annotateNotes(notes.map((note) => shape(note, true)), resolution);
+  const out = new Map();
+  for (let i = 0; i < notes.length; i++) out.set(notes[i].id, { kind: played[i].kind, natural: plain[i].hopo });
+  return out;
+}
+
+// A .chart note stores no type: the game reads a single note close after a
+// different fret as a HOPO, the force flag flips that, and a tap is a tap.
+// The flags that make a note whose plain reading is `natural` play as
+// `kind`.
+function flagsFor(kind, natural) {
+  return kind === "tap" ? { tap: true, force: false } : { tap: false, force: (kind === "hopo") !== natural };
+}
+
+// `types` maps note ids to the type ("strum", "hopo" or "tap") each should
+// play as; the others stay as they are.
+function withTypes(doc, types) {
+  if (!types.size) return doc;
+  const kinds = noteKinds(doc.notes, doc.resolution);
+  let changed = false;
+  const notes = doc.notes.map((note) => {
+    const kind = types.get(note.id);
+    if (!kind || kinds.get(note.id).kind === kind) return note;
+    changed = true;
+    return { ...note, ...flagsFor(kind, kinds.get(note.id).natural) };
+  });
+  return changed ? { ...doc, notes } : doc;
+}
+
+// The notes `ids` made to play as `kind`.
+function withNoteType(doc, ids, kind) {
+  return withTypes(doc, new Map([...ids].map((id) => [id, kind])));
+}
+
+// Every note keeps the type it showed before an edit: moving a note, or the
+// one before it, or making a chord can change how the game reads the next
+// one, so the notes left in `after` that were in `before` get the flags that
+// keep them playing as they did. `types` names notes the edit gives a type
+// of their own (new notes, pasted ones); it wins over what they were.
+function keepTypes(before, after, types = new Map()) {
+  const was = noteKinds(before.notes, before.resolution);
+  const want = new Map(types);
+  for (const note of after.notes) {
+    if (!want.has(note.id) && was.has(note.id)) want.set(note.id, was.get(note.id).kind);
+  }
+  return withTypes(after, want);
+}
+
 function makeRangeId(kind) {
   return `${kind === "solo" ? "solo" : "sp"}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 }
@@ -81,10 +135,9 @@ function makeRangeId(kind) {
 function normalizeRanges(ranges, preferredId = "") {
   const groups = new Map();
   for (const range of ranges) {
-    const startTick = Math.max(0, Math.min(range.startTick, range.endTick));
-    const endTick = Math.max(0, Math.max(range.startTick, range.endTick));
-    if (endTick <= startTick) continue;
-    const clean = { ...range, startTick, endTick };
+    const span = wholeSpan(range.startTick, range.endTick);
+    if (!span) continue;
+    const clean = { ...range, ...span };
     const group = groups.get(clean.kind) || [];
     group.push(clean);
     groups.set(clean.kind, group);
@@ -153,22 +206,35 @@ function applyOperation(state, action) {
         }
         return { ...note, tick, lanes, sustainsByLane };
       });
-      return commit(state, withNotes(doc, moved));
+      // A note moved onto another joins it; the one already there stays.
+      const notes = [...moved.filter((note) => !ids.has(note.id)), ...moved.filter((note) => ids.has(note.id))];
+      return commit(state, keepTypes(doc, withNotes(doc, notes)));
     }
     case "deleteNotes": {
       const ids = new Set(action.ids);
       if (!ids.size) return state;
       const notes = doc.notes.filter((note) => !ids.has(note.id));
-      return { ...commit(state, withNotes(doc, notes)), selectedNoteIds: [] };
+      return { ...commit(state, keepTypes(doc, withNotes(doc, notes))), selectedNoteIds: [] };
     }
     case "eraseGesture": {
       const ids = new Set(action.ids || []);
       const rangeIds = new Set(action.rangeIds || []);
       const sustainCuts = new Map((action.sustainCuts || []).map((cut) => [cut.id, Math.max(0, Math.round(cut.sustain || 0))]));
       const rangeCuts = new Map((action.rangeCuts || []).map((cut) => [cut.id, Math.max(0, Math.round(cut.endTick || 0))]));
-      if (!ids.size && !rangeIds.size && !sustainCuts.size && !rangeCuts.size) return state;
+      // Frets taken off chords: [{ id, lanes }].
+      const laneCuts = new Map((action.laneCuts || []).map((cut) => [cut.id, new Set(cut.lanes)]));
+      if (!ids.size && !rangeIds.size && !sustainCuts.size && !rangeCuts.size && !laneCuts.size) return state;
       const notes = doc.notes
         .filter((note) => !ids.has(note.id))
+        .map((note) => {
+          const cut = laneCuts.get(note.id);
+          if (!cut || note.open) return note;
+          const lanes = note.lanes.filter((lane) => !cut.has(lane));
+          const sustainsByLane = {};
+          for (const lane of lanes) sustainsByLane[lane] = note.sustainsByLane[lane] || 0;
+          return { ...note, lanes, sustainsByLane };
+        })
+        .filter((note) => note.open || note.lanes.length)
         .map((note) => {
           if (!sustainCuts.has(note.id)) return note;
           const value = sustainCuts.get(note.id);
@@ -185,7 +251,7 @@ function applyOperation(state, action) {
           return { ...range, endTick };
         })
         .filter((range) => range.endTick > range.startTick);
-      const nextDoc = withNotes({ ...doc, ranges }, notes);
+      const nextDoc = keepTypes(doc, withNotes({ ...doc, ranges }, notes));
       return {
         ...commit(state, nextDoc),
         selectedNoteIds: pruneNoteSelection(state.selectedNoteIds, nextDoc),
@@ -198,6 +264,9 @@ function applyOperation(state, action) {
       const sustain = Math.max(0, action.sustain || 0);
       const existing = doc.notes.find((note) => note.tick === tick);
       let notes;
+      // A new note plays as `kind` (strum unless said); a fret added to a
+      // note makes a chord that keeps the note's type.
+      const types = new Map();
       if (existing) {
         const note = { ...existing, lanes: [...existing.lanes], sustainsByLane: { ...existing.sustainsByLane } };
         if (lane === "open") {
@@ -221,8 +290,59 @@ function applyOperation(state, action) {
           sustainsByLane: lane === "open" ? { open: sustain } : { [lane]: sustain },
         };
         notes = [...doc.notes, note];
+        types.set(note.id, action.kind || "strum");
       }
-      return commit(state, withNotes(doc, notes));
+      return commit(state, keepTypes(doc, withNotes(doc, notes), types));
+    }
+    case "setNoteType": {
+      const nextDoc = withNoteType(doc, new Set(action.ids || []), action.kind);
+      return nextDoc === doc ? state : commit(state, nextDoc);
+    }
+    case "pasteNotes": {
+      // Copies (ticks from 0) placed from `at`, each playing as the `kind`
+      // it had when copied. A copy on a note's tick replaces that note, so
+      // the paste lands exactly as copied (never merged into a chord), and
+      // only the pasted notes become the selection.
+      const at = Math.max(0, Math.round(action.at || 0));
+      const types = new Map();
+      const copies = (action.notes || []).map(({ kind, ...note }) => {
+        const id = `note_${note.tick + at}_${Math.random().toString(36).slice(2, 7)}`;
+        if (kind) types.set(id, kind);
+        return {
+          ...note,
+          id,
+          tick: note.tick + at,
+          lanes: [...note.lanes],
+          sustainsByLane: { ...note.sustainsByLane },
+        };
+      });
+      if (!copies.length) return state;
+      const pastedTicks = new Set(copies.map((note) => note.tick));
+      const kept = doc.notes.filter((note) => !pastedTicks.has(note.tick));
+      const nextDoc = keepTypes(doc, withNotes(doc, [...kept, ...copies]), types);
+      const alive = new Set(nextDoc.notes.map((note) => note.id));
+      return {
+        ...commit(state, nextDoc),
+        selectedNoteIds: copies.map((note) => note.id).filter((id) => alive.has(id)),
+        selectedRangeIds: [],
+      };
+    }
+    case "removeLane": {
+      // One fret off a chord (the stage's right-click); the last one, or an
+      // open note, takes the note.
+      const note = doc.notes.find((n) => n.id === action.id);
+      if (!note) return state;
+      const keep = action.lane === "open" ? [] : note.lanes.filter((lane) => lane !== action.lane);
+      if (keep.length === note.lanes.length && action.lane !== "open") return state;
+      let notes;
+      if (!keep.length) notes = doc.notes.filter((n) => n.id !== note.id);
+      else {
+        const sustainsByLane = {};
+        for (const lane of keep) sustainsByLane[lane] = note.sustainsByLane[lane] || 0;
+        notes = doc.notes.map((n) => (n.id === note.id ? { ...note, lanes: keep, sustainsByLane } : n));
+      }
+      const nextDoc = keepTypes(doc, withNotes(doc, notes));
+      return { ...commit(state, nextDoc), selectedNoteIds: pruneNoteSelection(state.selectedNoteIds, nextDoc) };
     }
     case "toggleTap": {
       const ids = new Set(action.ids);
@@ -256,10 +376,11 @@ function applyOperation(state, action) {
     }
     case "quantizeSelection": {
       const ids = new Set(action.ids?.length ? action.ids : doc.notes.map((n) => n.id));
-      const notes = doc.notes.map((note) =>
-        ids.has(note.id) ? { ...note, tick: quantizeTick(note.tick, doc.resolution, action.snap) } : note
-      );
-      return commit(state, withNotes(doc, notes));
+      const notes = [
+        ...doc.notes.filter((note) => !ids.has(note.id)),
+        ...doc.notes.filter((note) => ids.has(note.id)).map((note) => ({ ...note, tick: quantizeTick(note.tick, doc.resolution, action.snap) })),
+      ];
+      return commit(state, keepTypes(doc, withNotes(doc, notes)));
     }
     case "splitChords": {
       const ids = new Set(action.ids || []);
@@ -267,6 +388,9 @@ function applyOperation(state, action) {
       const step = snapTicks(doc.resolution, action.snap) || Math.max(1, Math.round(doc.resolution / 4));
       const usedTicks = new Set(doc.notes.filter((note) => !ids.has(note.id)).map((note) => note.tick));
       const notes = [];
+      // Each single note plays as its chord did.
+      const kinds = noteKinds(doc.notes, doc.resolution);
+      const types = new Map();
       let changed = false;
       for (const note of doc.notes) {
         if (!ids.has(note.id) || note.open || note.lanes.length <= 1) {
@@ -276,9 +400,11 @@ function applyOperation(state, action) {
         changed = true;
         for (const [index, lane] of [...note.lanes].sort((a, b) => a - b).entries()) {
           const tick = nextFreeTick(note.tick + step * index, usedTicks, step);
+          const id = `${note.id}_split_${lane}_${Math.random().toString(36).slice(2, 6)}`;
+          types.set(id, kinds.get(note.id).kind);
           notes.push({
             ...note,
-            id: `${note.id}_split_${lane}_${Math.random().toString(36).slice(2, 6)}`,
+            id,
             tick,
             lanes: [lane],
             open: false,
@@ -287,27 +413,42 @@ function applyOperation(state, action) {
         }
       }
       if (!changed) return state;
-      return { ...commit(state, withNotes(doc, notes)), selectedNoteIds: [] };
+      return { ...commit(state, keepTypes(doc, withNotes(doc, notes), types)), selectedNoteIds: [] };
     }
     case "addRange": {
-      const startTick = Math.max(0, Math.min(action.startTick, action.endTick));
-      const endTick = Math.max(0, Math.max(action.startTick, action.endTick));
-      if (endTick <= startTick) return state;
-      const range = {
-        id: makeRangeId(action.kind),
-        kind: action.kind,
-        startTick,
-        endTick,
-      };
+      const span = wholeSpan(action.startTick, action.endTick);
+      if (!span) return state;
+      const range = { id: makeRangeId(action.kind), kind: action.kind, ...span };
       const ranges = normalizeRanges([...doc.ranges, range], range.id);
-      return { ...commit(state, { ...doc, ranges }), selectedRangeIds: [range.id] };
+      // From the rail's tools the selection stays as it is.
+      return { ...commit(state, { ...doc, ranges }), selectedRangeIds: action.keepSelection ? state.selectedRangeIds : [range.id] };
+    }
+    case "removeRangeSpan": {
+      // Takes a span out of a kind's ranges, cutting a range in two where
+      // the span sits inside it.
+      const span = wholeSpan(action.startTick, action.endTick);
+      if (!span) return state;
+      let changed = false;
+      const ranges = [];
+      for (const range of doc.ranges) {
+        if (range.kind !== action.kind || range.endTick <= span.startTick || range.startTick >= span.endTick) {
+          ranges.push(range);
+          continue;
+        }
+        changed = true;
+        if (range.startTick < span.startTick) ranges.push({ ...range, endTick: span.startTick });
+        if (range.endTick > span.endTick) ranges.push({ ...range, id: makeRangeId(range.kind), startTick: span.endTick });
+      }
+      if (!changed) return state;
+      const nextDoc = { ...doc, ranges: normalizeRanges(ranges) };
+      return { ...commit(state, nextDoc), selectedRangeIds: pruneRangeSelection(state.selectedRangeIds, nextDoc) };
     }
     case "updateRange": {
       const ranges = normalizeRanges(doc.ranges.map((range) => {
         if (range.id !== action.id) return range;
-        const startTick = Math.max(0, action.startTick ?? range.startTick);
-        const endTick = Math.max(0, action.endTick ?? range.endTick);
-        return { ...range, startTick: Math.min(startTick, endTick), endTick: Math.max(startTick, endTick) };
+        const startTick = Number(action.startTick ?? range.startTick);
+        const endTick = Number(action.endTick ?? range.endTick);
+        return Number.isFinite(startTick) && Number.isFinite(endTick) ? { ...range, startTick, endTick } : range;
       }), action.id);
       const nextDoc = { ...doc, ranges };
       return { ...commit(state, nextDoc), selectedRangeIds: pruneRangeSelection(state.selectedRangeIds, nextDoc) };
@@ -376,7 +517,7 @@ function applyOperation(state, action) {
       }
       redos = [...redos].sort((a, b) => a.region.startTick - b.region.startTick);
       const runs = [...(doc.runs || []), run];
-      const nextDoc = untouchRegions(withNotes({ ...doc, redos, runs }, notes), areas.map((area) => area.region));
+      const nextDoc = untouchRegions(keepTypes(doc, withNotes({ ...doc, redos, runs }, notes)), areas.map((area) => area.region));
       return { ...commit(state, nextDoc), selectedNoteIds: [] };
     }
     // picks: [{ redoId, index }], applied as one step.
@@ -395,7 +536,7 @@ function applyOperation(state, action) {
         regions.push(redo.region);
       }
       if (!regions.length) return state;
-      return { ...commit(state, untouchRegions(withNotes({ ...doc, redos }, notes), regions)), selectedNoteIds: [] };
+      return { ...commit(state, untouchRegions(keepTypes(doc, withNotes({ ...doc, redos }, notes)), regions)), selectedNoteIds: [] };
     }
     default:
       return state;
@@ -405,8 +546,8 @@ function applyOperation(state, action) {
 // Note changes made by hand. Star power and solo ranges are left out: a
 // regenerate never replaces them.
 const HAND_EDITS = new Set([
-  "moveNotes", "deleteNotes", "eraseGesture", "addNote", "toggleTap", "toggleForce",
-  "paintNoteFlag", "setSustain", "quantizeSelection", "splitChords",
+  "moveNotes", "deleteNotes", "eraseGesture", "addNote", "removeLane", "toggleTap", "toggleForce",
+  "paintNoteFlag", "setSustain", "quantizeSelection", "splitChords", "setNoteType", "pasteNotes",
 ]);
 
 function noteSignature(note) {
@@ -447,6 +588,43 @@ export function handEditedRegions(doc, regions) {
 function trackHandEdits(state, next, action) {
   if (next === state || !HAND_EDITS.has(action.type) || next.doc === state.doc) return next;
   return { ...next, doc: withTouched(state.doc, next.doc) };
+}
+
+// Action types that mutate the chart and therefore need a draft + dirty flag.
+const EDITOR_MUTATING = new Set([
+  "moveNotes", "deleteNotes", "addNote", "removeLane", "toggleTap", "toggleForce", "paintNoteFlag", "setSustain",
+  "quantizeSelection", "splitChords", "eraseGesture", "addRange", "updateRange", "deleteRanges", "deleteSelection",
+  "applyRedo", "pickRedoTakes", "undo", "redo", "setNoteType", "pasteNotes", "removeRangeSpan",
+]);
+
+// Whether a change alters the chart (not just the selection or a no-op), so
+// it needs saving.
+export function editorChangeMutates(editorState, change) {
+  if (!EDITOR_MUTATING.has(change.type)) return false;
+  // Undoing a pick alone leaves the chart as it is: nothing to save.
+  if (change.type === "undo") return editorState.past.at(-1)?.doc !== undefined && editorState.past.at(-1).doc !== editorState.doc;
+  if (change.type === "redo") return editorState.future[0]?.doc !== undefined && editorState.future[0].doc !== editorState.doc;
+  if (change.type === "deleteSelection") {
+    return editorState.selectedNoteIds.length > 0 || editorState.selectedRangeIds.length > 0;
+  }
+  if (change.type === "setNoteType") {
+    const ids = new Set(change.ids || []);
+    return Boolean(editorState.doc && withNoteType(editorState.doc, ids, change.kind) !== editorState.doc);
+  }
+  if (change.type === "pasteNotes") return Boolean(change.notes?.length);
+  if (change.type === "removeRangeSpan") return applyOperation(editorState, change) !== editorState;
+  if (change.type === "deleteNotes" || change.type === "toggleTap" || change.type === "toggleForce" || change.type === "paintNoteFlag") {
+    return Boolean(change.ids?.length);
+  }
+  if (change.type === "eraseGesture") return Boolean(change.ids?.length || change.laneCuts?.length || change.rangeIds?.length || change.sustainCuts?.length || change.rangeCuts?.length);
+  if (change.type === "splitChords") {
+    const ids = new Set(change.ids || []);
+    return Boolean(editorState.doc?.notes.some((note) => ids.has(note.id) && !note.open && note.lanes.length > 1));
+  }
+  if (change.type === "deleteRanges") return Boolean(change.ids?.length);
+  if (change.type === "moveNotes") return Boolean(change.ids?.length && (change.deltaTick || change.deltaLane));
+  if (change.type === "setSustain") return Boolean(change.id);
+  return true;
 }
 
 export function editorReducer(state, action) {

@@ -19,6 +19,12 @@
 //                                            [--scratch <dir>]
 //                                            [--difficulty <easy|medium|hard|expert>]
 //                                            [--seed <int>]
+//                                            [--generator <id>]
+//                                            [--onnx-folder <name>]   (run the generator on another model folder)
+//                                            [--timing-detector <id>]
+//                                            [--hardware cpu|webgpu]
+//                                            [--lyrics <text file>] [--language en|es|pt|ja]
+//                                            [--drum-flags off,on,auto,...]   (drum models: dyn,fill,roll prompt flags)
 //                                            [--keep-output]
 //
 // Defaults pick the shortest `song.ogg` from the model repo's customs folder
@@ -38,7 +44,7 @@ const demucsWorkspace = require("../../electron/demucsWorkspace.cjs");
 const APP_ROOT = path.resolve(__dirname, "..", "..");
 const ENGINE_ROOT = path.join(APP_ROOT, "engine");
 const ENGINE_BIN = path.join(ENGINE_ROOT, "bin", "autochart-engine.cjs");
-const ONNX_GENERATOR_ID = "autochart.fretformer.v1-onnx";
+const DEFAULT_GENERATOR_ID = "autochart.fretformer.v1-onnx";
 
 // Optional local library of <song>/song.ogg folders to pick test audio from.
 const MODEL_REPO_CUSTOMS = process.env.AUTOCHART_TEST_AUDIO_ROOT || "";
@@ -58,6 +64,7 @@ function parseArgs(argv) {
     difficulty: "hard",
     seed: 12345,
     keepOutput: false,
+    generator: DEFAULT_GENERATOR_ID,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -71,6 +78,13 @@ function parseArgs(argv) {
     else if (arg === "--scratch") args.scratch = path.resolve(next());
     else if (arg === "--difficulty") args.difficulty = String(next());
     else if (arg === "--seed") args.seed = Number.parseInt(next(), 10);
+    else if (arg === "--generator") args.generator = String(next());
+    else if (arg === "--onnx-folder") args.onnxFolder = String(next());
+    else if (arg === "--timing-detector") args.timingDetector = String(next());
+    else if (arg === "--hardware") args.hardware = String(next());
+    else if (arg === "--lyrics") args.lyrics = path.resolve(next());
+    else if (arg === "--language") args.language = String(next());
+    else if (arg === "--drum-flags") args.drumFlags = String(next());
     else if (arg === "--keep-output") args.keepOutput = true;
     else if (arg === "--help" || arg === "-h") args.help = true;
     else throw new Error(`Unknown option: ${arg}`);
@@ -93,9 +107,9 @@ async function fileExists(p) {
   }
 }
 
-async function assertSelectedModelsFolder(modelsFolder) {
+async function assertSelectedModelsFolder(modelsFolder, generator) {
   if (!modelsFolder) return;
-  const nested = path.join(modelsFolder, "fretformer-v1", "manifest.json");
+  const nested = path.join(modelsFolder, generator.models?.onnxFolder || "fretformer-v1", "manifest.json");
   const direct = path.join(modelsFolder, "manifest.json");
   if (!(await fileExists(nested)) && !(await fileExists(direct))) {
     throw new Error(
@@ -159,23 +173,27 @@ function buildJob({
   seed,
   generator,
   modelsFolder,
+  // None: the job names no beat finder, so the model's default runs (the
+  // masked-diffusion one for the newer models, Beat This for the older).
+  timingDetector = "",
+  hardware = "",
+  lyrics = "",
+  language = "",
+  drumFlags = "",
 }) {
   // A representative non-auto knob (chords=3) so CFG + descriptor tokens are
   // actually exercised. Guidance > 1 with knobsActive triggers CFG.
-  const knobs = {
-    speed: null,
-    chords: 3,
-    technique: null,
-    movement: null,
-    repetition: null,
-  };
+  const knobNames = Array.isArray(generator.capabilities?.descriptorKnobs)
+    ? generator.capabilities.descriptorKnobs
+    : ["speed", "chords", "technique", "movement", "repetition"];
+  const knobs = Object.fromEntries(knobNames.map((name) => [name, name === "chords" ? 3 : null]));
   const guidanceScale = 2.5;
   const temperature = 0.9;
   const topP = 0.95;
   return {
     schemaVersion: 1,
     jobId,
-    generatorId: ONNX_GENERATOR_ID,
+    generatorId: generator.id,
     generatorLabel: generator.label,
     generator,
     engineVersion: "onnx-smoke",
@@ -195,9 +213,8 @@ function buildJob({
     title: "ONNX Smoke",
     metadata: { title: "ONNX Smoke", artist: "Autochart Smoke" },
     difficulty,
-    stripSustains: false,
     generation: {
-      generatorId: ONNX_GENERATOR_ID,
+      generatorId: generator.id,
       presetId: "tight",
       presetName: "Tight",
       modified: true,
@@ -205,8 +222,7 @@ function buildJob({
         difficulty,
         temperature,
         topP,
-        stripSustains: false,
-        timingDetector: "beat_this_custom_timing",
+        ...(timingDetector ? { timingDetector } : {}),
         seedMode: "fixed",
         seed,
         knobs,
@@ -216,16 +232,19 @@ function buildJob({
         difficulty,
         temperature,
         topP,
-        stripSustains: false,
-        timingDetector: "beat_this_custom_timing",
-        detector: "beat_this_custom_timing",
+        ...(timingDetector ? { timingDetector, detector: timingDetector === "source_chart_sync" ? "source_chart" : timingDetector } : {}),
         timingRaw: true,
-        bpmTolerance: 0,
         seed,
         knobs,
         guidanceScale,
+        // vocals models that read lyrics
+        ...(lyrics ? { lyrics } : {}),
+        ...(language ? { lyricsLanguage: language } : {}),
+        // drum models that read prompt flags (dyn, fill, roll)
+        ...(drumFlags ? { drumFlags: Object.fromEntries(["dyn", "fill", "roll"].map((n, i) => [n, drumFlags.split(",")[i] || "auto"])) } : {}),
       },
     },
+    ...(hardware ? { hardwareMode: hardware } : {}),
     engine: {
       platform: process.platform,
       runtime: generator.runtime || null,
@@ -350,20 +369,24 @@ async function readJson(p) {
   return JSON.parse(await fs.readFile(p, "utf8"));
 }
 
-async function loadGenerator() {
+async function loadGenerator(id) {
   const manifest = await readJson(path.join(ENGINE_ROOT, "manifest.json"));
-  const gen = (manifest.generators || []).find((g) => g.id === ONNX_GENERATOR_ID);
-  if (!gen) throw new Error(`ONNX generator missing from ${ENGINE_ROOT}/manifest.json`);
+  const gen = (manifest.generators || []).find((g) => g.id === id);
+  if (!gen) throw new Error(`ONNX generator ${id} missing from ${ENGINE_ROOT}/manifest.json`);
   return gen;
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
-    console.log("Usage: node engine/test/generate-onnx-smoke.cjs [--audio <path>] [--models-folder <path>] [--scratch <dir>] [--difficulty <hard>] [--seed <int>] [--keep-output]");
+    console.log("Usage: node engine/test/generate-onnx-smoke.cjs [--audio <path>] [--models-folder <path>] [--scratch <dir>] [--difficulty <hard>] [--seed <int>] [--generator <id>] [--keep-output]");
     return;
   }
-  await assertSelectedModelsFolder(args.modelsFolder);
+  const loaded = await loadGenerator(args.generator);
+  const generator = args.onnxFolder
+    ? { ...loaded, models: { ...(loaded.models || {}), onnxFolder: args.onnxFolder } }
+    : loaded;
+  await assertSelectedModelsFolder(args.modelsFolder, generator);
   const audio = args.audio || (await pickDefaultAudio());
   if (!(await fileExists(audio))) throw new Error(`Audio not found: ${audio}`);
   log("audio", audio);
@@ -377,7 +400,6 @@ async function main() {
   await fs.mkdir(outputDir, { recursive: true });
   await fs.mkdir(cacheDir, { recursive: true });
 
-  const generator = await loadGenerator();
   const audioSha256 = await sha256File(audio);
   const demucsWorkspacePath = await demucsWorkspace.resolveDemucsWorkspace(
     cacheDir,
@@ -396,6 +418,11 @@ async function main() {
     seed: args.seed,
     generator,
     modelsFolder: args.modelsFolder,
+    timingDetector: args.timingDetector,
+    hardware: args.hardware,
+    lyrics: args.lyrics ? await fs.readFile(args.lyrics, "utf8") : "",
+    language: args.language,
+    drumFlags: args.drumFlags || "",
   });
   await fs.writeFile(jobPath, `${JSON.stringify(job, null, 2)}\n`, "utf8");
   log("job", jobPath);
@@ -445,7 +472,34 @@ async function main() {
 
   // notes.chart validation
   const chartText = await fs.readFile(result.chartPath, "utf8");
-  const noteSection = `${args.difficulty[0].toUpperCase()}${args.difficulty.slice(1)}Single`;
+  // A vocals model's notes are in the report (a .chart holds only its
+  // phrases): pitched notes, phrases, and the take's tempo map.
+  if (generator.capabilities?.instrument === "vocals") {
+    const report = result.reportPath ? await readJson(result.reportPath) : null;
+    const line = report?.vocals?.lines?.[0];
+    if (!line || !line.notes.length) throw new Error("The vocals run's report has no notes.");
+    if (!line.phrases.length) throw new Error("The vocals run's report has no phrases.");
+    if (!report.vocals.sync?.bpms?.length) throw new Error("The vocals run's report has no tempo map.");
+    if (!/\[SyncTrack\]/.test(chartText) || !/phrase_start/.test(chartText)) throw new Error("The vocals chart has no tempo map or phrases.");
+    const pitches = line.notes.map((note) => note[2]);
+    const kinds = { sung: 0, slide: 0, talky: 0 };
+    for (const note of line.notes) kinds[note[3] === "+" ? "slide" : note[3].endsWith("#") ? "talky" : "sung"] += 1;
+    const words = line.notes.filter((note) => note[3] && note[3] !== "+" && note[3] !== "#").length;
+    const partials = events.filter((e) => e.type === "partial_chart");
+    log("vocals", {
+      notes: line.notes.length, ...kinds, phrases: line.phrases.length, syllables: words,
+      ...(report.lyrics ? { lyricsGiven: report.lyrics.given, language: report.lyrics.language, lines: report.lyrics.lines.length } : {}),
+      pitchRange: `${Math.min(...pitches)}-${Math.max(...pitches)}`,
+      resolution: report.vocals.resolution, partials: partials.length, wallSeconds: wallSeconds.toFixed(1),
+    });
+    if (!partials.some((e) => e.done || e.complete)) throw new Error("No final partial_chart event.");
+    await fs.writeFile(path.join(scratch, "vocals.json"), `${JSON.stringify(report.vocals)}\n`, "utf8");
+    log("vocals smoke passed");
+    return;
+  }
+  // A drum or bass model writes the difficulty's drum or bass part instead of guitar.
+  const partSuffix = { drums: "Drums", bass: "DoubleBass" }[generator.capabilities?.instrument] || "Single";
+  const noteSection = `${args.difficulty[0].toUpperCase()}${args.difficulty.slice(1)}${partSuffix}`;
   const parsed = parseChartForSmoke(chartText, noteSection);
   if (!parsed.sections[noteSection]) {
     throw new Error(`Chart has no [${noteSection}] section.`);
@@ -554,7 +608,6 @@ async function main() {
     check("temperature", report.temperature, 0.9);
     check("top_p", report.top_p, 0.95);
     check("seed", report.seed, args.seed);
-    check("strip_sustains", report.strip_sustains, false);
     if (report.descriptor_knobs) {
       check("descriptor_knobs.chords", report.descriptor_knobs.chords, 3);
     }
@@ -571,7 +624,7 @@ async function main() {
     platform: process.platform,
     arch: process.arch,
     audio,
-    generatorId: ONNX_GENERATOR_ID,
+    generatorId: generator.id,
     jobId,
     wallSeconds,
     stages: stagesSeen,
